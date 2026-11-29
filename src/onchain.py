@@ -59,6 +59,8 @@ class OnChainResult:
     bonding_curve_pct: float = 0
     bonding_curve_sol: float = 0
     is_pump_token: bool = False
+    is_token_2022: bool = False
+    has_dangerous_extension: bool = False
     warnings: list = None
     score: int = 0  # 0-100
     # Which reads actually succeeded. A False here means the matching fields
@@ -444,8 +446,74 @@ class OnChainAnalyzer:
 
     # ── Mint Account Analysis ─────────────────────────────────
 
+    # SPL Token-2022 ExtensionType discriminants (u16 LE in TLV stream at byte 166+)
+    _EXT_TRANSFER_FEE_CONFIG = 1
+    _EXT_CONFIDENTIAL_TRANSFER_MINT = 2
+    _EXT_NON_TRANSFERABLE = 4
+    _EXT_DEFAULT_ACCOUNT_STATE = 6
+    _EXT_PERMANENT_DELEGATE = 12
+    _EXT_TRANSFER_HOOK = 14
+    _EXT_PAUSABLE_CONFIG = 26
+
+    def _check_token_2022_extensions(self, raw: bytes, result: OnChainResult):
+        """Inspect SPL Token-2022 TLV extensions after the 165-byte base Mint/Account padding."""
+        if len(raw) <= 82:
+            return
+        if len(raw) < 166 or raw[165] != 1:  # AccountType::Mint == 1
+            result.has_dangerous_extension = True
+            result.warnings.append("Malformed Token-2022 mint extension header")
+            return
+
+        offset = 166
+        while offset + 4 <= len(raw):
+            ext_type, ext_len = struct.unpack_from("<HH", raw, offset)
+            offset += 4
+            if ext_type == 0:
+                break  # Uninitialized padding
+            if offset + ext_len > len(raw):
+                result.has_dangerous_extension = True
+                result.warnings.append("Truncated Token-2022 extension data")
+                break
+            body = raw[offset : offset + ext_len]
+            offset += ext_len
+
+            if ext_type == self._EXT_TRANSFER_FEE_CONFIG:
+                older_bps = struct.unpack_from("<H", body, 88)[0] if len(body) >= 90 else 10_000
+                newer_bps = struct.unpack_from("<H", body, 106)[0] if len(body) >= 108 else 10_000
+                has_fee_auth = any(body[:32]) if len(body) >= 32 else True
+                bps = max(older_bps, newer_bps)
+                if bps > 0 or has_fee_auth:
+                    result.has_dangerous_extension = True
+                    result.warnings.append(
+                        f"Token-2022 TransferFee ({bps / 100:.2f}%, mutable={has_fee_auth})"
+                    )
+            elif ext_type == self._EXT_CONFIDENTIAL_TRANSFER_MINT:
+                result.has_dangerous_extension = True
+                result.warnings.append("Token-2022 ConfidentialTransferMint active")
+            elif ext_type == self._EXT_NON_TRANSFERABLE:
+                result.has_dangerous_extension = True
+                result.warnings.append("Token-2022 NonTransferable — cannot sell")
+            elif ext_type == self._EXT_DEFAULT_ACCOUNT_STATE:
+                state_val = body[0] if body else 2
+                if state_val == 2:  # AccountState::Frozen
+                    result.has_dangerous_extension = True
+                    result.warnings.append("Token-2022 DefaultAccountState is Frozen")
+            elif ext_type == self._EXT_PERMANENT_DELEGATE:
+                if len(body) < 32 or any(body[:32]):
+                    result.has_dangerous_extension = True
+                    result.warnings.append("Token-2022 PermanentDelegate active — can seize tokens")
+            elif ext_type == self._EXT_TRANSFER_HOOK:
+                # authority[0..32] + program_id[32..64]
+                if len(body) < 64 or any(body[:64]):
+                    result.has_dangerous_extension = True
+                    result.warnings.append("Token-2022 TransferHook active — honeypot risk")
+            elif ext_type == self._EXT_PAUSABLE_CONFIG:
+                if len(body) < 33 or any(body[:32]) or body[32] != 0:
+                    result.has_dangerous_extension = True
+                    result.warnings.append("Token-2022 Pausable extension active")
+
     async def _check_mint_account(self, mint: str, result: OnChainResult):
-        """Read mint account to check authorities and supply."""
+        """Read mint account to check authorities, supply, and Token-2022 extensions."""
         try:
             info = await self._get_account_info_strict(mint)
         except RpcUnavailable:
@@ -454,6 +522,10 @@ class OnChainAnalyzer:
         if not info:
             result.warnings.append("Mint account not found")
             return
+
+        owner = info.get("owner", "")
+        if owner == TOKEN_2022:
+            result.is_token_2022 = True
 
         data = info.get("data", [])
         if not data or len(data) < 2:
@@ -479,6 +551,10 @@ class OnChainAnalyzer:
             result.freeze_authority_revoked = (freeze_auth_option == 0)
             if not result.freeze_authority_revoked:
                 result.warnings.append("Freeze authority active — can freeze your tokens")
+
+            if result.is_token_2022 or len(raw) > 82:
+                self._check_token_2022_extensions(raw, result)
+
             result.mint_read_ok = True
 
         except Exception as e:
@@ -662,6 +738,9 @@ class OnChainAnalyzer:
             score += 10
         else:
             score -= 15
+
+        if r.has_dangerous_extension:
+            score -= 40
 
         if r.top_holder_pct < 10:
             score += 15

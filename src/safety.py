@@ -73,6 +73,8 @@ class SafetyChecker:
                 warnings.extend(onchain_result.warnings)
                 if not onchain_result.freeze_authority_revoked:
                     scores["onchain"] = max(scores["onchain"] - 20, 0)
+                if onchain_result.has_dangerous_extension:
+                    scores["onchain"] = 0
                 if onchain_result.top_holder_pct > self.cfg.max_top_holder_pct:
                     scores["onchain"] = max(scores["onchain"] - 15, 0)
             except Exception as e:
@@ -97,12 +99,33 @@ class SafetyChecker:
             if onchain_result:
                 if not onchain_result.freeze_authority_revoked:
                     passed = False
+                if onchain_result.has_dangerous_extension:
+                    passed = False
                 if onchain_result.top_holder_pct > self.cfg.max_top_holder_pct:
                     passed = False
         else:
             passed = final >= 40 and scores["liq"] >= 30 and scores["honeypot"] >= 20
-            if onchain_result and not onchain_result.freeze_authority_revoked:
+            if self.cfg.min_liquidity_usd > 0 and token.liquidity_usd < self.cfg.min_liquidity_usd:
                 passed = False
+                warnings.append(
+                    f"Liquidity below min: ${token.liquidity_usd:,.0f} < ${self.cfg.min_liquidity_usd:,.0f}"
+                )
+            if (self.cfg.min_token_age_sec > 0
+                    and token.pair_created_at > 0
+                    and token.age_seconds < self.cfg.min_token_age_sec):
+                passed = False
+                warnings.append(
+                    f"Token too young: {token.age_seconds:.0f}s < {self.cfg.min_token_age_sec:.0f}s"
+                )
+            if onchain_result:
+                if not onchain_result.freeze_authority_revoked:
+                    passed = False
+                if onchain_result.has_dangerous_extension:
+                    passed = False
+
+        if self.cfg.require_social and not getattr(token, "has_socials", False):
+            passed = False
+            warnings.append("Missing social links")
 
         # Fail closed: if the on-chain layer could not be read, the freeze
         # authority and holder checks above ran on default values and prove

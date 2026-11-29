@@ -25,6 +25,7 @@ CONFIRMED = "confirmed"
 FAILED = "failed"
 UNKNOWN = "unknown"
 PENDING = "pending"   # internal: RPC answered, signature not seen yet
+REJECTED = "rejected"  # internal: RPC explicitly rejected the fallback send
 
 # A transaction's blockhash is valid for ~150 slots (roughly 60-80s). Past
 # this, a signature the RPC has never seen can no longer land.
@@ -38,6 +39,8 @@ class TradeResult:
     sig: str = ""                 # signature that decided the outcome
     via_lightning: bool = False
     sigs: list[str] = field(default_factory=list)  # every signature attempted
+    via_jito: bool = False        # True iff the Jito bundle (and tip_tx) landed
+    tip_sig: str = ""             # signature of Jito tip_tx when via_jito is True
 
     @property
     def confirmed(self) -> bool:
@@ -63,32 +66,54 @@ class TxOutcome:
     token_post: float = 0.0       # UI token balance after the tx
 
 
-def _account_keys(tx_result: dict) -> list[str]:
+def account_keys(tx_result: dict) -> list[str]:
     msg = (tx_result.get("transaction") or {}).get("message") or {}
     keys = []
     for k in msg.get("accountKeys") or []:
         keys.append(k.get("pubkey", "") if isinstance(k, dict) else str(k))
-    # Raw (non-parsed) encodings list lookup-table addresses separately
+    # Raw (non-parsed) and v0 lookup-table addresses live under meta.loadedAddresses
     loaded = (tx_result.get("meta") or {}).get("loadedAddresses") or {}
-    if loaded and not any(isinstance(k, dict)
-                          for k in msg.get("accountKeys") or []):
-        keys.extend(loaded.get("writable") or [])
-        keys.extend(loaded.get("readonly") or [])
+    if loaded:
+        existing = set(keys)
+        for addr in (loaded.get("writable") or []) + (loaded.get("readonly") or []):
+            s = addr.get("pubkey", "") if isinstance(addr, dict) else str(addr)
+            if s and s not in existing:
+                keys.append(s)
+                existing.add(s)
     return keys
+
+
+_account_keys = account_keys
+
+
+def _ui_token_amount(ui: dict | None) -> float:
+    if not ui:
+        return 0.0
+    amount = ui.get("uiAmount")
+    if amount is None:
+        try:
+            amount = int(ui.get("amount", 0)) / (10 ** int(ui.get("decimals", 0)))
+        except (TypeError, ValueError, ZeroDivisionError):
+            amount = 0.0
+    return float(amount or 0.0)
+
+
+def owner_token_balances(balances: list | None, owner: str) -> dict[str, float]:
+    """Map mint -> total UI token balance held by `owner` in a pre/post list."""
+    totals: dict[str, float] = {}
+    for b in balances or []:
+        if b.get("owner") == owner:
+            mint = b.get("mint", "")
+            if mint:
+                totals[mint] = totals.get(mint, 0.0) + _ui_token_amount(b.get("uiTokenAmount"))
+    return totals
 
 
 def _token_total(balances: list, owner: str, mint: str) -> float:
     total = 0.0
     for b in balances or []:
         if b.get("owner") == owner and b.get("mint") == mint:
-            ui = b.get("uiTokenAmount") or {}
-            amount = ui.get("uiAmount")
-            if amount is None:
-                try:
-                    amount = int(ui.get("amount", 0)) / (10 ** int(ui.get("decimals", 0)))
-                except (TypeError, ValueError):
-                    amount = 0
-            total += float(amount or 0)
+            total += _ui_token_amount(b.get("uiTokenAmount"))
     return total
 
 
@@ -102,7 +127,7 @@ def parse_tx_outcome(tx_result: dict | None, owner: str, mint: str) -> TxOutcome
     meta = tx_result.get("meta") or {}
     out = TxOutcome(err=meta.get("err"), fee=(meta.get("fee") or 0) / 1e9)
 
-    keys = _account_keys(tx_result)
+    keys = account_keys(tx_result)
     pre = meta.get("preBalances") or []
     post = meta.get("postBalances") or []
     if owner in keys:
@@ -209,6 +234,73 @@ async def send_signed_tx(http, rpc_urls: list[str], tx) -> tuple[str, bool | Non
             ambiguous = True
             log.warning(f"  RPC send error ({rpc_url[:30]}): {type(e).__name__}")
     return sig, (None if ambiguous else False)
+
+
+async def confirm_jito_or_rpc(
+    http,
+    rpc_urls: list[str],
+    signature: str,
+    signed_tx,
+    tip_sig: str = "",
+    total_timeout: float = BLOCKHASH_EXPIRY_SEC,
+    jito_window: float = 4.0,
+    poll_interval: float = 0.4,
+    backoff: bool = False,
+    fallback_full_timeout: bool = False,
+) -> tuple[str, bool]:
+    """Watch a Jito-submitted tx briefly; if dropped, broadcast the SAME signed
+    transaction over standard RPC (idempotent — cannot double-execute).
+
+    Returns (status, via_jito) where `via_jito` is True iff the Jito bundle
+    (and therefore `tip_tx`) actually landed on-chain.
+    """
+    window = min(jito_window, total_timeout)
+    status = await confirm_signature(
+        http, rpc_urls, signature,
+        timeout=window, poll_interval=poll_interval, backoff=backoff,
+    )
+    if status == CONFIRMED:
+        return CONFIRMED, True
+    if status in (FAILED, UNKNOWN):
+        return status, False
+
+    # PENDING: RPC is reachable and has not seen the tx — the Jito bundle was
+    # likely dropped in the auction. Broadcast the identical signed tx via RPC.
+    log.warning(
+        f"  Jito bundle not landed after {window:.1f}s, "
+        f"broadcasting same signed tx via RPC: {signature[:16]}..."
+    )
+    _sig, accepted = await send_signed_tx(http, rpc_urls, signed_tx)
+    if accepted is False:
+        # Check once in case the Jito bundle landed right as RPC rejected it
+        late = await _signature_status(http, rpc_urls, signature, True)
+        if late == CONFIRMED:
+            tip_landed = (
+                await _signature_status(http, rpc_urls, tip_sig, True) == CONFIRMED
+                if tip_sig else False
+            )
+            return CONFIRMED, tip_landed
+        return REJECTED, False
+
+    rem = total_timeout if fallback_full_timeout else max(total_timeout - window, 0.05)
+    status2 = await confirm_signature(
+        http, rpc_urls, signature,
+        timeout=rem, poll_interval=poll_interval, backoff=backoff,
+    )
+    if status2 == CONFIRMED:
+        tip_landed = (
+            await _signature_status(http, rpc_urls, tip_sig, True) == CONFIRMED
+            if tip_sig else False
+        )
+        return CONFIRMED, tip_landed
+    return status2, False
+
+
+async def is_signature_confirmed(http, rpc_urls: list[str], signature: str) -> bool:
+    """Single ledger-history status check."""
+    if not signature:
+        return False
+    return await _signature_status(http, rpc_urls, signature, True) == CONFIRMED
 
 
 async def get_tx_result(http, rpc_urls: list[str], signature: str,

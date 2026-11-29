@@ -65,8 +65,8 @@ def main():
         config.paper_trading = True
     if args.strategy:
         config.strategy = args.strategy
-    if args.max_sol:
-        config.max_buy_sol = args.max_sol
+    if args.max_sol is not None:
+        config.set_max_buy_sol(args.max_sol)
     if args.interval:
         config.poll_interval = args.interval
 

@@ -20,8 +20,9 @@ from config import (
     PUMPPORTAL_WS_URL, JITO_BUNDLE_URL,
 )
 from txutil import (
-    TradeResult, CONFIRMED, FAILED, UNKNOWN, PENDING, BLOCKHASH_EXPIRY_SEC,
-    confirm_signature, send_signed_tx, get_tx_result,
+    TradeResult, CONFIRMED, FAILED, UNKNOWN, PENDING, REJECTED,
+    BLOCKHASH_EXPIRY_SEC, confirm_signature, confirm_jito_or_rpc,
+    is_signature_confirmed, send_signed_tx, get_tx_result,
 )
 
 log = logging.getLogger(__name__)
@@ -33,6 +34,9 @@ class _Sent:
     sig: str = ""
     via_lightning: bool = False
     ambiguous: bool = False   # submitted-or-not is unknown (timeout after send)
+    via_jito: bool = False
+    tip_sig: str = ""
+    signed_tx: VersionedTransaction | None = None
 
 
 class PumpPortal:
@@ -42,12 +46,13 @@ class PumpPortal:
     - Transaction confirmation (verify tx actually landed)
     - Retry logic (3 attempts with backoff)
     - Timeout handling
-    - Jito bundle support for MEV protection
+    - Jito bundle support for MEV protection (with idempotent RPC fallback)
     """
 
     MAX_RETRIES = 3
     BUY_MAX_WAIT = BLOCKHASH_EXPIRY_SEC  # watch a buy until it can no longer land
     SELL_CONFIRM_TIMEOUT = 15  # seconds for sells
+    JITO_CONFIRM_WINDOW = 4.0  # seconds before broadcasting same tx via RPC
     RETRY_DELAY = 1.5     # seconds between retries
 
     # Official Jito tip accounts
@@ -104,15 +109,34 @@ class PumpPortal:
                 sent = _Sent()
 
             if sent.sig:
+                if sent.via_jito and sent.signed_tx is not None:
+                    status, landed_jito = await confirm_jito_or_rpc(
+                        self.http, self._rpc_urls, sent.sig, sent.signed_tx,
+                        tip_sig=sent.tip_sig,
+                        total_timeout=self.BUY_MAX_WAIT,
+                        jito_window=self.JITO_CONFIRM_WINDOW,
+                    )
+                    if status == REJECTED:
+                        log.warning(f"  Buy rejected on RPC fallback (attempt {attempt}/{self.MAX_RETRIES})")
+                        if attempt < self.MAX_RETRIES:
+                            await asyncio.sleep(self.RETRY_DELAY * attempt)
+                        continue
+                else:
+                    status = await confirm_signature(
+                        self.http, self._rpc_urls, sent.sig,
+                        timeout=self.BUY_MAX_WAIT,
+                    )
+                    landed_jito = False
+
                 sigs.append(sent.sig)
-                status = await confirm_signature(
-                    self.http, self._rpc_urls, sent.sig,
-                    timeout=self.BUY_MAX_WAIT,
-                )
                 self._record_tx("buy", mint, sol_amount, sent.sig,
                                 status == CONFIRMED)
                 if status == CONFIRMED:
-                    return TradeResult(CONFIRMED, sent.sig, sent.via_lightning, sigs)
+                    return TradeResult(
+                        CONFIRMED, sent.sig, sent.via_lightning, sigs,
+                        via_jito=landed_jito,
+                        tip_sig=sent.tip_sig if landed_jito else "",
+                    )
                 if status == UNKNOWN:
                     log.warning(f"  Buy outcome unknown (RPC unreachable): {sent.sig[:16]}...")
                     return TradeResult(UNKNOWN, sent.sig, sent.via_lightning, sigs)
@@ -148,6 +172,7 @@ class PumpPortal:
         """
         amount = token_amount if token_amount is not None else f"{sell_pct}%"
         sigs: list[str] = []
+        tip_by_sig: dict[str, str] = {}
         undecided = False
 
         for attempt in range(1, self.MAX_RETRIES + 1):
@@ -163,14 +188,36 @@ class PumpPortal:
                 sent = _Sent()
 
             if sent.sig:
+                if sent.tip_sig:
+                    tip_by_sig[sent.sig] = sent.tip_sig
+                if sent.via_jito and sent.signed_tx is not None:
+                    status, landed_jito = await confirm_jito_or_rpc(
+                        self.http, self._rpc_urls, sent.sig, sent.signed_tx,
+                        tip_sig=sent.tip_sig,
+                        total_timeout=self.SELL_CONFIRM_TIMEOUT,
+                        jito_window=self.JITO_CONFIRM_WINDOW,
+                        fallback_full_timeout=True,
+                    )
+                    if status == REJECTED:
+                        log.warning(f"  Sell rejected on RPC fallback (attempt {attempt}/{self.MAX_RETRIES})")
+                        if attempt < self.MAX_RETRIES:
+                            await asyncio.sleep(self.RETRY_DELAY * attempt)
+                        continue
+                else:
+                    status = await confirm_signature(
+                        self.http, self._rpc_urls, sent.sig,
+                        timeout=self.SELL_CONFIRM_TIMEOUT,
+                    )
+                    landed_jito = False
+
                 sigs.append(sent.sig)
-                status = await confirm_signature(
-                    self.http, self._rpc_urls, sent.sig,
-                    timeout=self.SELL_CONFIRM_TIMEOUT,
-                )
                 self._record_tx("sell", mint, 0, sent.sig, status == CONFIRMED)
                 if status == CONFIRMED:
-                    return TradeResult(CONFIRMED, sent.sig, sent.via_lightning, sigs)
+                    return TradeResult(
+                        CONFIRMED, sent.sig, sent.via_lightning, sigs,
+                        via_jito=landed_jito,
+                        tip_sig=sent.tip_sig if landed_jito else "",
+                    )
                 if status in (PENDING, UNKNOWN):
                     undecided = True
                     log.warning(f"  Sell tx not confirmed (attempt {attempt}): {sent.sig[:16]}...")
@@ -193,7 +240,12 @@ class PumpPortal:
         for sig in sigs:
             if await confirm_signature(self.http, self._rpc_urls, sig,
                                        timeout=0) == CONFIRMED:
-                return TradeResult(CONFIRMED, sig, False, sigs)
+                tsig = tip_by_sig.get(sig, "")
+                tip_ok = await is_signature_confirmed(self.http, self._rpc_urls, tsig) if tsig else False
+                return TradeResult(
+                    CONFIRMED, sig, False, sigs,
+                    via_jito=tip_ok, tip_sig=tsig if tip_ok else "",
+                )
 
         log.error(f"  Sell not confirmed after {self.MAX_RETRIES} attempts: {mint[:16]}")
         return TradeResult(UNKNOWN if undecided else FAILED, "", False, sigs)
@@ -318,9 +370,14 @@ class PumpPortal:
         # Try Jito bundle if enabled (skip for emergency sells)
         if self.use_jito and not skip_jito:
             try:
-                if await self._send_jito_bundle(tx):
+                tip_sig = await self._send_jito_bundle(tx)
+                if tip_sig:
                     log.info(f"  Jito bundle sent: {sig[:16]}...")
-                    return _Sent(sig=sig)
+                    return _Sent(
+                        sig=sig, via_jito=True,
+                        tip_sig=tip_sig if isinstance(tip_sig, str) else "",
+                        signed_tx=tx,
+                    )
                 log.warning("  Jito bundle failed, falling back to direct RPC")
             except Exception as e:
                 log.warning(f"  Jito error: {type(e).__name__}, falling back to direct RPC")
@@ -355,7 +412,12 @@ class PumpPortal:
         return VersionedTransaction(msg, [self.keypair])
 
     async def _send_jito_bundle(self, trade_tx: VersionedTransaction) -> str | None:
-        """Send trade tx + tip tx as a Jito bundle. Returns trade tx signature."""
+        """Send trade tx + tip tx as a Jito bundle.
+
+        Returns the `tip_tx` signature when the bundle is queued by Jito, or
+        None on rejection. Callers keep `signed_tx` so they can broadcast the
+        identical `trade_tx` via RPC if the Jito auction drops the bundle.
+        """
         blockhash = trade_tx.message.recent_blockhash
         tip_tx = self._build_tip_tx(blockhash)
 
@@ -380,9 +442,9 @@ class PumpPortal:
             log.warning(f"  Jito bundle error: {data['error']}")
             return None
 
-        trade_sig = str(trade_tx.signatures[0])
+        tip_sig = str(tip_tx.signatures[0])
         log.debug(f"  Jito bundle accepted, bundle_id={data.get('result', '?')}")
-        return trade_sig
+        return tip_sig
 
     # ── Helpers ────────────────────────────────────────────────
 
@@ -430,9 +492,18 @@ class PumpPortalStream:
         self._watched_tokens: set[str] = set()
         self._reconnect_callback = None
 
-    def on_new_token(self, cb): self._handlers["new_token"].append(cb)
-    def on_token_trade(self, cb): self._handlers["token_trade"].append(cb)
-    def on_account_trade(self, cb): self._handlers["account_trade"].append(cb)
+    def on_new_token(self, cb):
+        if cb not in self._handlers["new_token"]:
+            self._handlers["new_token"].append(cb)
+
+    def on_token_trade(self, cb):
+        if cb not in self._handlers["token_trade"]:
+            self._handlers["token_trade"].append(cb)
+
+    def on_account_trade(self, cb):
+        if cb not in self._handlers["account_trade"]:
+            self._handlers["account_trade"].append(cb)
+
     def on_reconnect(self, cb): self._reconnect_callback = cb
 
     async def connect(self, watch_tokens=None, watch_wallets=None):

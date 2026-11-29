@@ -51,6 +51,22 @@ class TelegramUI:
             self.states[chat_id] = UserState()
         return self.states[chat_id]
 
+    # ── Non-blocking Notifier wrappers ───────────────────────
+
+    async def _send_kb(self, text: str, kb: list, chat_id: str) -> int | None:
+        return await asyncio.to_thread(
+            self.bot.notify.send_with_keyboard, text, kb, chat_id
+        )
+
+    async def _edit_msg(self, chat_id: str, message_id: int, text: str,
+                        kb: list | None = None):
+        await asyncio.to_thread(
+            self.bot.notify.edit_message, chat_id, message_id, text, kb
+        )
+
+    async def _ack_cb(self, callback_id: str):
+        await asyncio.to_thread(self.bot.notify.answer_callback, callback_id)
+
     # ── Event entry point ────────────────────────────────────
 
     async def handle_event(self, event: dict):
@@ -73,7 +89,7 @@ class TelegramUI:
                 await self._send_fresh(chat_id, "settings")
 
         elif event["type"] == "callback":
-            self.bot.notify.answer_callback(event["callback_id"])
+            await self._ack_cb(event["callback_id"])
             await self._route_callback(chat_id, event["data"], event["message_id"])
 
         elif event["type"] == "text":
@@ -83,8 +99,8 @@ class TelegramUI:
 
     async def _send_home(self, chat_id: str):
         """Send a new dashboard message (becomes the persistent message)."""
-        text, kb = self._render_home()
-        msg_id = self.bot.notify.send_with_keyboard(text, kb, chat_id=chat_id)
+        text, kb = await self._render_home()
+        msg_id = await self._send_kb(text, kb, chat_id=chat_id)
         if msg_id:
             st = self._state(chat_id)
             st.menu_message_id = msg_id
@@ -94,7 +110,7 @@ class TelegramUI:
     async def _send_fresh(self, chat_id: str, screen: str):
         """Send a new message for a screen (when no persistent message exists)."""
         text, kb = await self._render_screen(screen)
-        msg_id = self.bot.notify.send_with_keyboard(text, kb, chat_id=chat_id)
+        msg_id = await self._send_kb(text, kb, chat_id=chat_id)
         if msg_id:
             st = self._state(chat_id)
             st.menu_message_id = msg_id
@@ -109,13 +125,13 @@ class TelegramUI:
             await self._send_fresh(chat_id, screen)
             return
         text, kb = await self._render_screen(screen)
-        self.bot.notify.edit_message(chat_id, mid, text, kb)
+        await self._edit_msg(chat_id, mid, text, kb)
         st.screen = screen
         st.awaiting_input = ""
 
     async def _render_screen(self, screen: str) -> tuple[str, list]:
         if screen == "home":
-            return self._render_home()
+            return await self._render_home()
         elif screen == "pos":
             return await self._render_positions()
         elif screen == "trades":
@@ -134,7 +150,7 @@ class TelegramUI:
             return self._render_copy_wallets()
         elif screen == "strategies":
             return self._render_strategies()
-        return self._render_home()
+        return await self._render_home()
 
     # ── Callback router ──────────────────────────────────────
 
@@ -174,7 +190,7 @@ class TelegramUI:
                 cfg_attr, typ, _, mn, mx, label = SETTINGS[param]
                 text = f"Enter new <b>{label}</b> ({mn}-{mx}):"
                 kb = [[_btn("Cancel", "settings")]]
-                self.bot.notify.edit_message(chat_id, message_id, text, kb)
+                await self._edit_msg(chat_id, message_id, text, kb)
 
         # Sell position
         elif data.startswith("sell_"):
@@ -200,7 +216,7 @@ class TelegramUI:
             st.awaiting_input = "cw_add"
             text = "Paste the wallet address to add:"
             kb = [[_btn("Cancel", "copywallets")]]
-            self.bot.notify.edit_message(chat_id, message_id, text, kb)
+            await self._edit_msg(chat_id, message_id, text, kb)
         elif data.startswith("cw_rm_"):
             await self._remove_copy_wallet(chat_id, data[6:], message_id)
 
@@ -211,20 +227,20 @@ class TelegramUI:
             self.bot.cfg.notify_only = True
             text = "Bot paused. Monitoring continues but no trades will execute."
             kb = [[_btn("Resume Trading", "resume"), _btn("Home", "home")]]
-            self.bot.notify.edit_message(chat_id, message_id, text, kb)
+            await self._edit_msg(chat_id, message_id, text, kb)
             st.screen = "paused"
         elif data == "resume":
             self.bot.cfg.notify_only = False
             text = "Bot resumed. Trading is active again."
             kb = [[_btn("Home", "home")]]
-            self.bot.notify.edit_message(chat_id, message_id, text, kb)
+            await self._edit_msg(chat_id, message_id, text, kb)
             st.screen = "home"
 
     # ── Screen renderers ─────────────────────────────────────
 
-    def _render_home(self) -> tuple[str, list]:
+    async def _render_home(self) -> tuple[str, list]:
         status = self.bot.risk.get_status()
-        sol = self.bot.wallet.get_sol_balance()
+        sol = await self.bot._sol_balance()
 
         # Uptime
         uptime_sec = time.time() - self._boot_time
@@ -273,7 +289,9 @@ class TelegramUI:
             pnl = pos.pnl_pct(token.price_usd) if token else 0
             emoji = "+" if pnl >= 0 else ""
             held = f"{pos.age_min:.0f}m"
-            sl = self.bot.cfg.momentum_stop_loss_pct
+            sl = (self.bot.cfg.momentum_stop_loss_pct
+                  if pos.strategy == "momentum"
+                  else self.bot.cfg.stop_loss_pct)
             tp = self.bot.cfg.take_profit_pct
 
             lines.append(
@@ -322,7 +340,6 @@ class TelegramUI:
         return text, kb
 
     def _render_stats(self) -> tuple[str, list]:
-        status = self.bot.risk.get_status()
         trades_all = self.bot.db.get_recent_trades(200)
         sells = [t for t in trades_all if t["action"] == "sell"]
 
@@ -439,20 +456,19 @@ class TelegramUI:
         ("Sniper", "sniper"),
     ]
 
+    def _is_strategy_loaded(self, key: str) -> bool:
+        if key == "momentum":
+            # Momentum is the built-in pipeline (`MemeBot._run_momentum`)
+            return hasattr(self.bot, "_run_momentum")
+        return hasattr(self.bot, key)
+
     def _render_strategies(self) -> tuple[str, list]:
         enabled = self.bot.strategies_enabled
         text = "<b>Strategies</b>\n\n"
         kb = []
         for label, key in self.ALL_STRATEGIES:
             on = key in enabled
-            # Only show strategies that were initialized at boot
-            initialized = hasattr(self.bot, {
-                "momentum": "momentum",
-                "graduation": "graduation",
-                "copy_trade": "copy_trade",
-                "sniper": "sniper",
-            }.get(key, ""))
-            status = "ON" if on else "OFF"
+            initialized = self._is_strategy_loaded(key)
             marker = "[x]" if on else "[ ]"
             text += f"{marker} {label}\n"
             if initialized:
@@ -470,13 +486,12 @@ class TelegramUI:
         if key in self.bot.strategies_enabled:
             self.bot.strategies_enabled.discard(key)
             log.info(f"Strategy disabled via Telegram: {key}")
-        else:
-            # Only enable if the strategy object was initialized at boot
-            attr = {"momentum": "momentum", "graduation": "graduation",
-                    "copy_trade": "copy_trade", "sniper": "sniper"}.get(key)
-            if attr and hasattr(self.bot, attr):
-                self.bot.strategies_enabled.add(key)
-                log.info(f"Strategy enabled via Telegram: {key}")
+        elif self._is_strategy_loaded(key):
+            self.bot.strategies_enabled.add(key)
+            # Ensure MintPool receives new_token events if momentum/graduation is enabled late
+            if key in ("momentum", "graduation") and hasattr(self.bot.stream, "on_new_token"):
+                self.bot.stream.on_new_token(self.bot._on_new_token_discovery)
+            log.info(f"Strategy enabled via Telegram: {key}")
 
     def _render_copy_wallets(self) -> tuple[str, list]:
         wallets = self.bot.cfg.copy_wallets
@@ -499,6 +514,15 @@ class TelegramUI:
 
     # ── Action handlers ──────────────────────────────────────
 
+    def _apply_setting(self, param: str, cfg_attr: str, val):
+        if param == "mb" and hasattr(self.bot.cfg, "set_max_buy_sol"):
+            self.bot.cfg.set_max_buy_sol(val)
+        elif param == "sl":
+            self.bot.cfg.momentum_stop_loss_pct = val
+            self.bot.cfg.stop_loss_pct = val
+        else:
+            setattr(self.bot.cfg, cfg_attr, val)
+
     async def _remove_copy_wallet(self, chat_id: str, prefix: str, message_id: int):
         """Remove a copy wallet by its 8-char prefix."""
         target = None
@@ -509,7 +533,7 @@ class TelegramUI:
         if not target:
             text = "Wallet not found."
             kb = [[_btn("Back", "copywallets")]]
-            self.bot.notify.edit_message(chat_id, message_id, text, kb)
+            await self._edit_msg(chat_id, message_id, text, kb)
             return
 
         # Remove from config
@@ -519,16 +543,14 @@ class TelegramUI:
             self.bot.copy_trade.wallets.discard(target)
         # Unsubscribe from WS
         try:
-            asyncio.get_event_loop().create_task(
-                self.bot.stream.unsubscribe_account(target)
-            )
+            await self.bot.stream.unsubscribe_account(target)
         except Exception:
             pass
         log.info(f"Copy wallet removed via Telegram: {target[:16]}...")
 
         text = f"Removed <code>{target[:6]}...{target[-4:]}</code>"
         kb = [[_btn("Back", "copywallets"), _btn("Home", "home")]]
-        self.bot.notify.edit_message(chat_id, message_id, text, kb)
+        await self._edit_msg(chat_id, message_id, text, kb)
 
     async def _add_copy_wallet(self, chat_id: str, address: str):
         """Add a copy wallet from text input."""
@@ -543,14 +565,14 @@ class TelegramUI:
         ):
             msg = "Invalid Solana address. Try again or cancel."
             kb = [[_btn("Cancel", "copywallets")]]
-            self.bot.notify.edit_message(chat_id, st.menu_message_id, msg, kb)
+            await self._edit_msg(chat_id, st.menu_message_id, msg, kb)
             st.awaiting_input = "cw_add"
             return
 
         if address in self.bot.cfg.copy_wallets:
             msg = "Wallet already in list."
             kb = [[_btn("Back", "copywallets")]]
-            self.bot.notify.edit_message(chat_id, st.menu_message_id, msg, kb)
+            await self._edit_msg(chat_id, st.menu_message_id, msg, kb)
             return
 
         # Add to config
@@ -560,16 +582,14 @@ class TelegramUI:
             self.bot.copy_trade.wallets.add(address)
         # Subscribe on WS
         try:
-            asyncio.get_event_loop().create_task(
-                self.bot.stream.subscribe_account(address)
-            )
+            await self.bot.stream.subscribe_account(address)
         except Exception:
             pass
         log.info(f"Copy wallet added via Telegram: {address[:16]}...")
 
         msg = f"Added <code>{address[:6]}...{address[-4:]}</code>"
         kb = [[_btn("Back", "copywallets"), _btn("Home", "home")]]
-        self.bot.notify.edit_message(chat_id, st.menu_message_id, msg, kb)
+        await self._edit_msg(chat_id, st.menu_message_id, msg, kb)
 
     async def _save_setting(self, chat_id: str, data: str, message_id: int):
         """Parse sv_<param>_<value> and apply."""
@@ -592,7 +612,7 @@ class TelegramUI:
             return
 
         old_val = getattr(self.bot.cfg, cfg_attr)
-        setattr(self.bot.cfg, cfg_attr, val)
+        self._apply_setting(param, cfg_attr, val)
 
         if typ == float and val == int(val) and cfg_attr not in ("max_buy_sol", "min_momentum_confidence"):
             new_str = f"{val:.0f}"
@@ -603,7 +623,7 @@ class TelegramUI:
 
         text = f"<b>{label}</b> updated: {old_val} -> {new_str}"
         kb = [[_btn("Back to Settings", "settings"), _btn("Home", "home")]]
-        self.bot.notify.edit_message(chat_id, message_id, text, kb)
+        await self._edit_msg(chat_id, message_id, text, kb)
         log.info(f"Setting changed via Telegram: {cfg_attr} = {val}")
 
     async def _handle_text_input(self, chat_id: str, text: str):
@@ -628,22 +648,22 @@ class TelegramUI:
         except (ValueError, TypeError):
             msg = f"Invalid value. Enter a number ({mn}-{mx}):"
             kb = [[_btn("Cancel", "settings")]]
-            self.bot.notify.edit_message(chat_id, st.menu_message_id, msg, kb)
+            await self._edit_msg(chat_id, st.menu_message_id, msg, kb)
             return
 
         if val < mn or val > mx:
             msg = f"Out of range. Enter a value between {mn} and {mx}:"
             kb = [[_btn("Cancel", "settings")]]
-            self.bot.notify.edit_message(chat_id, st.menu_message_id, msg, kb)
+            await self._edit_msg(chat_id, st.menu_message_id, msg, kb)
             return
 
         old_val = getattr(self.bot.cfg, cfg_attr)
-        setattr(self.bot.cfg, cfg_attr, val)
+        self._apply_setting(param, cfg_attr, val)
         st.awaiting_input = ""
 
         msg = f"<b>{label}</b> updated: {old_val} -> {val}"
         kb = [[_btn("Back to Settings", "settings"), _btn("Home", "home")]]
-        self.bot.notify.edit_message(chat_id, st.menu_message_id, msg, kb)
+        await self._edit_msg(chat_id, st.menu_message_id, msg, kb)
         log.info(f"Setting changed via Telegram (custom): {cfg_attr} = {val}")
 
     async def _handle_sell(self, chat_id: str, data: str, message_id: int):
@@ -666,45 +686,33 @@ class TelegramUI:
                 break
 
         if not target_mint:
-            text = f"Position not found (may have already been sold)."
+            text = "Position not found (may have already been sold)."
             kb = [[_btn("Positions", "pos"), _btn("Home", "home")]]
-            self.bot.notify.edit_message(chat_id, message_id, text, kb)
+            await self._edit_msg(chat_id, message_id, text, kb)
             return
 
         pos = self.bot.risk.positions[target_mint]
-        text = f"Selling {sell_pct}% of ${pos.symbol}..."
-        self.bot.notify.edit_message(chat_id, message_id, text, [])
+        # Manual operator action overrides automatic stuck-sell backoff
+        self.bot._sell_backoff.pop(target_mint, None)
+        self.bot._spawn_sell(target_mint, sell_pct, "manual_telegram")
 
-        try:
-            await self.bot._execute_sell(target_mint, sell_pct, "manual_telegram")
-            text = f"Sold {sell_pct}% of ${pos.symbol}."
-        except Exception as e:
-            text = f"Sell failed: {e}"
-            log.warning(f"Telegram manual sell error: {e}")
-
+        text = f"Queued {sell_pct}% sell of ${pos.symbol}."
         kb = [[_btn("Positions", "pos"), _btn("Home", "home")]]
-        self.bot.notify.edit_message(chat_id, message_id, text, kb)
+        await self._edit_msg(chat_id, message_id, text, kb)
 
     async def _execute_sell_all(self, chat_id: str, message_id: int):
-        """Sell all open positions."""
+        """Queue background sells for all open positions."""
         mints = list(self.bot.risk.positions.keys())
         if not mints:
             text = "No positions to sell."
             kb = [[_btn("Home", "home")]]
-            self.bot.notify.edit_message(chat_id, message_id, text, kb)
+            await self._edit_msg(chat_id, message_id, text, kb)
             return
 
-        text = f"Selling all {len(mints)} positions..."
-        self.bot.notify.edit_message(chat_id, message_id, text, [])
-
-        sold = 0
         for mint in mints:
-            try:
-                await self.bot._execute_sell(mint, 100, "manual_sell_all")
-                sold += 1
-            except Exception as e:
-                log.warning(f"Sell all error for {mint[:8]}: {e}")
+            self.bot._sell_backoff.pop(mint, None)
+            self.bot._spawn_sell(mint, 100, "manual_sell_all")
 
-        text = f"Sold {sold}/{len(mints)} positions."
+        text = f"Queued sell for all {len(mints)} position(s)."
         kb = [[_btn("Positions", "pos"), _btn("Home", "home")]]
-        self.bot.notify.edit_message(chat_id, message_id, text, kb)
+        await self._edit_msg(chat_id, message_id, text, kb)

@@ -78,7 +78,7 @@ class Config:
     paper_jupiter_fee_sol: float = 0.0005
     # Cap the priority fee at this % of the trade's SOL size (0 = no cap).
     max_fee_pct_of_trade: float = 5.0
-    strategy: str = "multi"
+    strategy: str = "momentum,graduation"
     notify_only: bool = False  # Run pipeline but don't execute trades, just notify
 
     # Position sizing (strategy-specific caps)
@@ -209,7 +209,7 @@ class Config:
             paper_fee_pct=_safe_float("PAPER_FEE_PCT", "1.5"),
             paper_jupiter_fee_sol=_safe_float("PAPER_JUPITER_FEE_SOL", "0.0005"),
             max_fee_pct_of_trade=_safe_float("MAX_FEE_PCT_OF_TRADE", "5"),
-            strategy=os.getenv("STRATEGY", "multi"),
+            strategy=os.getenv("STRATEGY", "momentum,graduation"),
             notify_only=os.getenv("NOTIFY_ONLY", "false").lower() == "true",
             max_buy_sol=_safe_float("MAX_BUY_SOL", "0.05"),
             momentum_max_buy_sol=_safe_float("MOMENTUM_MAX_BUY_SOL", "0.03"),
@@ -291,6 +291,13 @@ class Config:
         """Stop-loss used during the no-stop window: widened, but capped."""
         return min(stop * self.nostop_multiplier,
                    max(self.nostop_max_stop_pct, stop))
+
+    def set_max_buy_sol(self, value: float):
+        """Apply an explicit per-trade SOL cap across all strategies (CLI / Telegram UI)."""
+        self.max_buy_sol = value
+        self.momentum_max_buy_sol = value
+        self.graduation_max_buy_sol = value
+        self.copy_max_buy_sol = value
 
     def priority_fee_for(self, trade_sol: float, emergency: bool = False) -> float:
         """Priority fee for a pump.fun trade of `trade_sol`.

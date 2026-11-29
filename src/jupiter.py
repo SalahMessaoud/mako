@@ -2,30 +2,40 @@
 
 import asyncio
 import logging
-import time
 import base64
+from dataclasses import dataclass
 import httpx
 from solders.transaction import VersionedTransaction
 from solders.keypair import Keypair
 from config import JUPITER_QUOTE_URL, JUPITER_SWAP_URL, WSOL
 from txutil import (
-    TradeResult, CONFIRMED, FAILED, UNKNOWN, PENDING, BLOCKHASH_EXPIRY_SEC,
-    confirm_signature, send_signed_tx,
+    TradeResult, CONFIRMED, FAILED, UNKNOWN, PENDING, REJECTED,
+    BLOCKHASH_EXPIRY_SEC, confirm_signature, confirm_jito_or_rpc,
+    is_signature_confirmed, send_signed_tx,
 )
 
 log = logging.getLogger(__name__)
+
+
+@dataclass
+class _SwapSent:
+    sig: str = ""
+    via_jito: bool = False
+    tip_sig: str = ""
+    signed_tx: VersionedTransaction | None = None
 
 
 class JupiterSwap:
     """
     Jupiter V6 API client for trading graduated tokens (post-pump.fun migration).
     Fully async — never blocks the event loop.
-    Supports Jito bundle sending and direct RPC fallback.
+    Supports Jito bundle sending with idempotent direct RPC fallback.
     """
 
     MAX_RETRIES = 3
     RETRY_DELAY = 1.5
     SELL_CONFIRM_TIMEOUT = 30
+    JITO_CONFIRM_WINDOW = 4.0
 
     def __init__(self, rpc_url: str, keypair: Keypair = None,
                  slippage_bps: int = 1500, jito_sender=None,
@@ -58,30 +68,54 @@ class JupiterSwap:
 
         slippage = slippage_bps if slippage_bps is not None else self.slippage_bps
         sigs: list[str] = []
+        tip_by_sig: dict[str, str] = {}
         undecided = False
 
         for attempt in range(1, self.MAX_RETRIES + 1):
-            sig = None
+            sent = _SwapSent()
             try:
-                sig = await self._execute_swap(mint, WSOL, raw_amount, slippage, use_jito)
+                sent = await self._execute_swap(mint, WSOL, raw_amount, slippage, use_jito)
             except Exception as e:
                 log.error(f"  Jupiter sell error (attempt {attempt}): {type(e).__name__}: {e}")
-            if sig:
-                sigs.append(sig)
-                status = await confirm_signature(
-                    self.http, self._rpc_urls, sig,
-                    timeout=self.SELL_CONFIRM_TIMEOUT, poll_interval=0.5, backoff=True,
-                )
+            if sent.sig:
+                if sent.tip_sig:
+                    tip_by_sig[sent.sig] = sent.tip_sig
+                if sent.via_jito and sent.signed_tx is not None:
+                    status, landed_jito = await confirm_jito_or_rpc(
+                        self.http, self._rpc_urls, sent.sig, sent.signed_tx,
+                        tip_sig=sent.tip_sig,
+                        total_timeout=self.SELL_CONFIRM_TIMEOUT,
+                        jito_window=self.JITO_CONFIRM_WINDOW,
+                        poll_interval=0.5, backoff=True,
+                        fallback_full_timeout=True,
+                    )
+                    if status == REJECTED:
+                        log.warning(f"  Jupiter sell rejected on RPC fallback (attempt {attempt}/{self.MAX_RETRIES})")
+                        if attempt < self.MAX_RETRIES:
+                            await asyncio.sleep(self.RETRY_DELAY * attempt)
+                        continue
+                else:
+                    status = await confirm_signature(
+                        self.http, self._rpc_urls, sent.sig,
+                        timeout=self.SELL_CONFIRM_TIMEOUT, poll_interval=0.5, backoff=True,
+                    )
+                    landed_jito = False
+
+                sigs.append(sent.sig)
                 if status == CONFIRMED:
-                    log.info(f"  Jupiter sell confirmed: {sig[:16]}...")
-                    return TradeResult(CONFIRMED, sig, False, sigs)
+                    log.info(f"  Jupiter sell confirmed: {sent.sig[:16]}...")
+                    return TradeResult(
+                        CONFIRMED, sent.sig, False, sigs,
+                        via_jito=landed_jito,
+                        tip_sig=sent.tip_sig if landed_jito else "",
+                    )
                 if status in (PENDING, UNKNOWN):
                     undecided = True
-                    log.warning(f"  Jupiter tx not confirmed (attempt {attempt}): {sig}")
+                    log.warning(f"  Jupiter tx not confirmed (attempt {attempt}): {sent.sig}")
                     if not resend_on_timeout:
-                        return TradeResult(UNKNOWN, sig, False, sigs)
+                        return TradeResult(UNKNOWN, sent.sig, False, sigs)
                 else:
-                    log.warning(f"  Jupiter sell failed on-chain (attempt {attempt}): {sig}")
+                    log.warning(f"  Jupiter sell failed on-chain (attempt {attempt}): {sent.sig}")
             else:
                 log.warning(f"  Jupiter sell failed (attempt {attempt}/{self.MAX_RETRIES})")
 
@@ -91,7 +125,12 @@ class JupiterSwap:
         for sig in sigs:
             if await confirm_signature(self.http, self._rpc_urls, sig,
                                        timeout=0) == CONFIRMED:
-                return TradeResult(CONFIRMED, sig, False, sigs)
+                tsig = tip_by_sig.get(sig, "")
+                tip_ok = await is_signature_confirmed(self.http, self._rpc_urls, tsig) if tsig else False
+                return TradeResult(
+                    CONFIRMED, sig, False, sigs,
+                    via_jito=tip_ok, tip_sig=tsig if tip_ok else "",
+                )
 
         log.error(f"  Jupiter sell not confirmed after {self.MAX_RETRIES} attempts: {mint[:16]}")
         return TradeResult(UNKNOWN if undecided else FAILED, "", False, sigs)
@@ -113,27 +152,47 @@ class JupiterSwap:
         sigs: list[str] = []
 
         for attempt in range(1, self.MAX_RETRIES + 1):
-            sig = None
+            sent = _SwapSent()
             try:
-                sig = await self._execute_swap(WSOL, mint, raw_sol, slippage, use_jito)
+                sent = await self._execute_swap(WSOL, mint, raw_sol, slippage, use_jito)
             except Exception as e:
                 log.error(f"  Jupiter buy error (attempt {attempt}): {type(e).__name__}: {e}")
-            if sig:
-                sigs.append(sig)
-                status = await confirm_signature(
-                    self.http, self._rpc_urls, sig,
-                    timeout=BLOCKHASH_EXPIRY_SEC, poll_interval=0.5, backoff=True,
-                )
+            if sent.sig:
+                if sent.via_jito and sent.signed_tx is not None:
+                    status, landed_jito = await confirm_jito_or_rpc(
+                        self.http, self._rpc_urls, sent.sig, sent.signed_tx,
+                        tip_sig=sent.tip_sig,
+                        total_timeout=BLOCKHASH_EXPIRY_SEC,
+                        jito_window=self.JITO_CONFIRM_WINDOW,
+                        poll_interval=0.5, backoff=True,
+                    )
+                    if status == REJECTED:
+                        log.warning(f"  Jupiter buy rejected on RPC fallback (attempt {attempt}/{self.MAX_RETRIES})")
+                        if attempt < self.MAX_RETRIES:
+                            await asyncio.sleep(self.RETRY_DELAY * attempt)
+                        continue
+                else:
+                    status = await confirm_signature(
+                        self.http, self._rpc_urls, sent.sig,
+                        timeout=BLOCKHASH_EXPIRY_SEC, poll_interval=0.5, backoff=True,
+                    )
+                    landed_jito = False
+
+                sigs.append(sent.sig)
                 if status == CONFIRMED:
-                    log.info(f"  Jupiter buy confirmed: {sig[:16]}...")
-                    return TradeResult(CONFIRMED, sig, False, sigs)
+                    log.info(f"  Jupiter buy confirmed: {sent.sig[:16]}...")
+                    return TradeResult(
+                        CONFIRMED, sent.sig, False, sigs,
+                        via_jito=landed_jito,
+                        tip_sig=sent.tip_sig if landed_jito else "",
+                    )
                 if status == UNKNOWN:
-                    log.warning(f"  Jupiter buy outcome unknown (RPC unreachable): {sig[:16]}...")
-                    return TradeResult(UNKNOWN, sig, False, sigs)
+                    log.warning(f"  Jupiter buy outcome unknown (RPC unreachable): {sent.sig[:16]}...")
+                    return TradeResult(UNKNOWN, sent.sig, False, sigs)
                 if status == PENDING:
-                    log.warning(f"  Jupiter buy tx expired without landing: {sig[:16]}...")
-                    return TradeResult(FAILED, sig, False, sigs)
-                log.warning(f"  Jupiter buy failed on-chain (attempt {attempt}): {sig}")
+                    log.warning(f"  Jupiter buy tx expired without landing: {sent.sig[:16]}...")
+                    return TradeResult(FAILED, sent.sig, False, sigs)
+                log.warning(f"  Jupiter buy failed on-chain (attempt {attempt}): {sent.sig}")
             else:
                 log.warning(f"  Jupiter buy failed (attempt {attempt}/{self.MAX_RETRIES})")
 
@@ -162,7 +221,7 @@ class JupiterSwap:
 
     async def _execute_swap(self, input_mint: str, output_mint: str,
                             raw_amount: int, slippage_bps: int,
-                            use_jito: bool) -> str | None:
+                            use_jito: bool) -> _SwapSent:
         """Generic swap: get quote, build tx, sign, send."""
         pubkey = str(self.keypair.pubkey())
         direction = "sell" if output_mint == WSOL else "buy"
@@ -177,14 +236,14 @@ class JupiterSwap:
         if quote_resp.status_code != 200:
             log.error(f"  Jupiter {direction} quote error: {quote_resp.status_code} "
                       f"{quote_resp.text[:100]}")
-            return None
+            return _SwapSent()
 
         quote_data = quote_resp.json()
         out_amount = int(quote_data.get("outAmount", 0))
         if out_amount <= 0:
             token = output_mint if direction == "buy" else input_mint
             log.warning(f"  Jupiter {direction} quote returned 0 for {token[:16]}")
-            return None
+            return _SwapSent()
 
         log.debug(f"  Jupiter {direction} quote: {raw_amount} -> {out_amount}")
 
@@ -199,13 +258,13 @@ class JupiterSwap:
         if swap_resp.status_code != 200:
             log.error(f"  Jupiter {direction} swap error: {swap_resp.status_code} "
                       f"{swap_resp.text[:100]}")
-            return None
+            return _SwapSent()
 
         swap_data = swap_resp.json()
         swap_tx_b64 = swap_data.get("swapTransaction")
         if not swap_tx_b64:
             log.error(f"  Jupiter {direction} swap returned no transaction")
-            return None
+            return _SwapSent()
 
         # 3. Deserialize, sign, send
         tx_bytes = base64.b64decode(swap_tx_b64)
@@ -221,9 +280,14 @@ class JupiterSwap:
         # Try Jito bundle first
         if use_jito and self._jito_sender:
             try:
-                if await self._jito_sender(tx):
+                tip_sig = await self._jito_sender(tx)
+                if tip_sig:
                     log.info(f"  Jupiter {direction} via Jito: {sig[:16]}...")
-                    return sig
+                    return _SwapSent(
+                        sig=sig, via_jito=True,
+                        tip_sig=tip_sig if isinstance(tip_sig, str) else "",
+                        signed_tx=tx,
+                    )
                 log.warning(f"  Jito failed for Jupiter {direction}, falling back to direct RPC")
             except Exception as e:
                 log.warning(f"  Jito error for Jupiter {direction}: {type(e).__name__}, "
@@ -233,8 +297,8 @@ class JupiterSwap:
         # the signature is returned and confirmation decides the outcome.
         _sig, accepted = await send_signed_tx(self.http, self._rpc_urls, tx)
         if accepted is False:
-            return None
-        return sig
+            return _SwapSent()
+        return _SwapSent(sig=sig)
 
     async def close(self):
         await self.http.aclose()

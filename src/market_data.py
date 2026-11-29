@@ -29,6 +29,7 @@ class TokenData:
     pair_created_at: int  # ms
     buys_5m: int
     sells_5m: int
+    has_socials: bool = False
 
     @property
     def age_seconds(self) -> float:
@@ -201,6 +202,8 @@ class MarketData:
         txns = pair.get("txns", {}).get("m5", {})
         pc = pair.get("priceChange", {})
         vol = pair.get("volume", {})
+        info = pair.get("info") or {}
+        has_socials = bool(info.get("socials") or info.get("websites"))
         return TokenData(
             mint=mint,
             symbol=base.get("symbol", "???"),
@@ -219,6 +222,7 @@ class MarketData:
             pair_created_at=int(pair.get("pairCreatedAt", 0) or 0),
             buys_5m=int(txns.get("buys", 0) or 0),
             sells_5m=int(txns.get("sells", 0) or 0),
+            has_socials=has_socials,
         )
 
     async def close(self):

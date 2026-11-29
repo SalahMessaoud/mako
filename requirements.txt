@@ -1,5 +1,4 @@
-# Solana
-solana>=0.34.0,<0.40.0   # 0.40 removed the sync client (solana.rpc.api) that wallet.py uses
+# Solana primitives
 solders>=0.21.0
 base58>=2.1.1
 

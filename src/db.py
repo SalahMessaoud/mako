@@ -20,7 +20,7 @@ class Database:
         # Resolved at construction, not import, so --db actually takes effect.
         self.path = path or os.getenv("BOT_DB_PATH", DEFAULT_DB_PATH)
         path = self.path
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")  # better concurrent access
@@ -149,17 +149,20 @@ class Database:
             self.conn.commit()
 
     def get_all_positions(self) -> list[dict]:
-        rows = self.conn.execute("SELECT * FROM positions").fetchall()
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM positions").fetchall()
         return [dict(r) for r in rows]
 
     def get_position(self, mint: str) -> dict | None:
-        row = self.conn.execute(
-            "SELECT * FROM positions WHERE mint = ?", (mint,)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM positions WHERE mint = ?", (mint,)
+            ).fetchone()
         return dict(row) if row else None
 
     def position_count(self) -> int:
-        return self.conn.execute("SELECT COUNT(*) FROM positions").fetchone()[0]
+        with self._lock:
+            return self.conn.execute("SELECT COUNT(*) FROM positions").fetchone()[0]
 
     # ── Trade History ─────────────────────────────────────────
 
@@ -178,26 +181,28 @@ class Database:
             self.conn.commit()
 
     def get_recent_trades(self, limit: int = 50) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM trades ORDER BY timestamp DESC LIMIT ?", (limit,)
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM trades ORDER BY timestamp DESC LIMIT ?", (limit,)
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def get_strategy_stats(self, strategy: str, hours: int = 24) -> dict:
         since = time.time() - hours * 3600
-        rows = self.conn.execute("""
-            SELECT action, COUNT(*) as cnt, SUM(pnl_sol) as total_pnl,
-                   AVG(pnl_sol) as avg_pnl
-            FROM trades WHERE strategy = ? AND timestamp > ? AND action = 'sell'
-            GROUP BY action
-        """, (strategy, since)).fetchall()
-        if not rows:
-            return {"trades": 0, "pnl": 0, "avg_pnl": 0, "win_rate": 0}
-        row = rows[0]
-        wins = self.conn.execute("""
-            SELECT COUNT(*) FROM trades
-            WHERE strategy = ? AND timestamp > ? AND action = 'sell' AND pnl_sol > 0
-        """, (strategy, since)).fetchone()[0]
+        with self._lock:
+            rows = self.conn.execute("""
+                SELECT action, COUNT(*) as cnt, SUM(pnl_sol) as total_pnl,
+                       AVG(pnl_sol) as avg_pnl
+                FROM trades WHERE strategy = ? AND timestamp > ? AND action = 'sell'
+                GROUP BY action
+            """, (strategy, since)).fetchall()
+            if not rows:
+                return {"trades": 0, "pnl": 0, "avg_pnl": 0, "win_rate": 0}
+            row = rows[0]
+            wins = self.conn.execute("""
+                SELECT COUNT(*) FROM trades
+                WHERE strategy = ? AND timestamp > ? AND action = 'sell' AND pnl_sol > 0
+            """, (strategy, since)).fetchone()[0]
         total = row["cnt"]
         return {
             "trades": total, "pnl": row["total_pnl"] or 0,
@@ -214,55 +219,58 @@ class Database:
 
     def get_daily_pnl(self) -> float:
         """Get today's total PnL."""
-        row = self.conn.execute(
-            "SELECT SUM(pnl_sol) FROM trades WHERE action='sell' AND timestamp > ?",
-            (self._today_start(),)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT SUM(pnl_sol) FROM trades WHERE action='sell' AND timestamp > ?",
+                (self._today_start(),)
+            ).fetchone()
         return row[0] or 0.0
 
     def count_buys_today(self) -> int:
         """Buys opened today — restores the daily trade cap after a restart."""
-        row = self.conn.execute(
-            "SELECT COUNT(*) FROM trades WHERE action='buy' AND timestamp > ?",
-            (self._today_start(),)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM trades WHERE action='buy' AND timestamp > ?",
+                (self._today_start(),)
+            ).fetchone()
         return row[0] or 0
 
     def get_recently_closed_mints(self, hours: int = 24) -> set[str]:
         """Mints fully sold recently — restores no-re-entry after a restart."""
-        rows = self.conn.execute(
-            "SELECT DISTINCT mint FROM trades WHERE action='sell' AND timestamp > ?",
-            (time.time() - hours * 3600,)
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT DISTINCT mint FROM trades WHERE action='sell' AND timestamp > ?",
+                (time.time() - hours * 3600,)
+            ).fetchall()
         return {r[0] for r in rows}
 
     # ── Wallet Scoring ────────────────────────────────────────
 
     def update_wallet_score(self, wallet: str, pnl_sol: float,
                             hold_sec: float, mint: str, won: bool):
-        row = self.conn.execute(
-            "SELECT * FROM wallet_scores WHERE wallet = ?", (wallet,)
-        ).fetchone()
-
-        if row:
-            total = row["total_trades"] + 1
-            wins = row["winning_trades"] + (1 if won else 0)
-            pnl = row["total_pnl_sol"] + pnl_sol
-            avg_hold = (row["avg_hold_sec"] * row["total_trades"] + hold_sec) / total
-            tokens = json.loads(row["tokens_traded"])
-            if mint not in tokens:
-                tokens.append(mint)
-            streak = (row["streak"] + 1) if won else min(row["streak"] - 1, 0)
-            # Score: win_rate * 60 + profitability * 30 + streak * 10
-            wr = wins / total * 100
-            prof = min(max(pnl / max(total, 1) * 100, -50), 50) + 50  # normalize 0-100
-            score = wr * 0.6 + prof * 0.3 + min(max(streak * 5 + 50, 0), 100) * 0.1
-        else:
-            total = 1; wins = 1 if won else 0; pnl = pnl_sol
-            avg_hold = hold_sec; tokens = [mint]
-            streak = 1 if won else -1; score = 50.0
-
         with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM wallet_scores WHERE wallet = ?", (wallet,)
+            ).fetchone()
+
+            if row:
+                total = row["total_trades"] + 1
+                wins = row["winning_trades"] + (1 if won else 0)
+                pnl = row["total_pnl_sol"] + pnl_sol
+                avg_hold = (row["avg_hold_sec"] * row["total_trades"] + hold_sec) / total
+                tokens = json.loads(row["tokens_traded"])
+                if mint not in tokens:
+                    tokens.append(mint)
+                streak = (row["streak"] + 1) if won else min(row["streak"] - 1, 0)
+                # Score: win_rate * 60 + profitability * 30 + streak * 10
+                wr = wins / total * 100
+                prof = min(max(pnl / max(total, 1) * 100, -50), 50) + 50  # normalize 0-100
+                score = wr * 0.6 + prof * 0.3 + min(max(streak * 5 + 50, 0), 100) * 0.1
+            else:
+                total = 1; wins = 1 if won else 0; pnl = pnl_sol
+                avg_hold = hold_sec; tokens = [mint]
+                streak = 1 if won else -1; score = 50.0
+
             self.conn.execute("""
                 INSERT OR REPLACE INTO wallet_scores
                 (wallet, total_trades, winning_trades, total_pnl_sol, last_trade_time,
@@ -273,15 +281,17 @@ class Database:
             self.conn.commit()
 
     def get_wallet_score(self, wallet: str) -> dict | None:
-        row = self.conn.execute(
-            "SELECT * FROM wallet_scores WHERE wallet = ?", (wallet,)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM wallet_scores WHERE wallet = ?", (wallet,)
+            ).fetchone()
         return dict(row) if row else None
 
     def get_all_wallet_scores(self) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM wallet_scores ORDER BY score DESC"
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM wallet_scores ORDER BY score DESC"
+            ).fetchall()
         return [dict(r) for r in rows]
 
     # ── Loss Streak Tracking ──────────────────────────────────
@@ -339,20 +349,22 @@ class Database:
 
     def is_on_cooldown(self, strategy: str) -> tuple[bool, float]:
         """Check if strategy is on loss cooldown. Returns (on_cooldown, seconds_remaining)."""
-        row = self.conn.execute(
-            "SELECT cooldown_until, consecutive_losses FROM loss_streaks WHERE strategy = ?",
-            (strategy,)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT cooldown_until, consecutive_losses FROM loss_streaks WHERE strategy = ?",
+                (strategy,)
+            ).fetchone()
         if not row:
             return False, 0
         remaining = row["cooldown_until"] - time.time()
         return remaining > 0, max(remaining, 0)
 
     def get_loss_streak(self, strategy: str) -> int:
-        row = self.conn.execute(
-            "SELECT consecutive_losses FROM loss_streaks WHERE strategy = ?",
-            (strategy,)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT consecutive_losses FROM loss_streaks WHERE strategy = ?",
+                (strategy,)
+            ).fetchone()
         return row["consecutive_losses"] if row else 0
 
     # ── Bot State ─────────────────────────────────────────────
@@ -366,9 +378,10 @@ class Database:
             self.conn.commit()
 
     def get_state(self, key: str, default=None):
-        row = self.conn.execute(
-            "SELECT value FROM bot_state WHERE key = ?", (key,)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT value FROM bot_state WHERE key = ?", (key,)
+            ).fetchone()
         return json.loads(row["value"]) if row else default
 
     # ── Blacklist ─────────────────────────────────────────────
@@ -382,9 +395,10 @@ class Database:
             self.conn.commit()
 
     def is_blacklisted(self, mint: str) -> bool:
-        row = self.conn.execute(
-            "SELECT 1 FROM token_blacklist WHERE mint = ?", (mint,)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM token_blacklist WHERE mint = ?", (mint,)
+            ).fetchone()
         return row is not None
 
     def blacklist_creator(self, creator: str, reason: str = ""):
@@ -396,15 +410,17 @@ class Database:
             self.conn.commit()
 
     def is_creator_blacklisted(self, creator: str) -> bool:
-        row = self.conn.execute(
-            "SELECT 1 FROM creator_blacklist WHERE creator = ?", (creator,)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM creator_blacklist WHERE creator = ?", (creator,)
+            ).fetchone()
         return row is not None
 
     # ── Cleanup ───────────────────────────────────────────────
 
     def close(self):
-        self.conn.close()
+        with self._lock:
+            self.conn.close()
 
     def cleanup_old_data(self, days: int = 7):
         cutoff = time.time() - days * 86400

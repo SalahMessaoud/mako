@@ -39,9 +39,12 @@ class SniperStrategy:
     """Snipe new tokens on Pump.fun within seconds of creation."""
 
     def __init__(self, min_sol_liq: float = 3.0, buy_delay: float = 2.0,
-                 db: Database = None):
+                 db: Database = None, min_dev_buy_sol: float = 0.5,
+                 require_social: bool = False):
         self.min_sol_liq = min_sol_liq
         self.buy_delay = buy_delay
+        self.min_dev_buy_sol = min_dev_buy_sol
+        self.require_social = require_social
         self.sniped: set[str] = set()
         self.blacklist_creators: set[str] = set()
         self.db = db
@@ -59,7 +62,10 @@ class SniperStrategy:
             return None
 
         creator = event.get("traderPublicKey", "")
-        if creator in self.blacklist_creators:
+        if creator and (
+            creator in self.blacklist_creators
+            or (self.db and self.db.is_creator_blacklisted(creator))
+        ):
             return None
 
         symbol = event.get("symbol", "???")
@@ -72,7 +78,11 @@ class SniperStrategy:
         initial_buy_sol = initial_buy / 1e9
 
         # Require meaningful dev buy — tiny/no buys are rug deployers
-        if initial_buy_sol < 0.5:
+        if initial_buy_sol < self.min_dev_buy_sol:
+            return None
+
+        uri = event.get("uri", "")
+        if self.require_social and not uri:
             return None
 
         score = 0.0
@@ -89,7 +99,6 @@ class SniperStrategy:
             score += 0.1
             reasons.append(f"Named: {name}")
 
-        uri = event.get("uri", "")
         if uri and "ipfs" in uri:
             score += 0.1
             reasons.append("Has metadata")
@@ -346,6 +355,9 @@ class GraduationStrategy:
         if not mint or mint in self.bought:
             return None
         if self.db and self.db.is_blacklisted(mint):
+            return None
+        creator_check = event.get("traderPublicKey", "")
+        if creator_check and self.db and self.db.is_creator_blacklisted(creator_check):
             return None
         if not self.onchain:
             return None

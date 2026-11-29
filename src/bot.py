@@ -22,7 +22,7 @@ from strategies import (
 )
 from notifications import Notifier
 from telegram_ui import TelegramUI
-from txutil import TradeResult, parse_tx_outcome
+from txutil import TradeResult, account_keys, owner_token_balances, parse_tx_outcome
 
 log = logging.getLogger(__name__)
 
@@ -253,10 +253,12 @@ class MemeBot:
         # Wallet
         if config.paper_trading:
             saved_bal = self.db.get_state("paper_balance")
-            self.wallet = PaperWallet(initial_sol=saved_bal or config.paper_balance_sol)
-            # Store initial balance for ROI calculation (only set once)
-            if not self.db.get_state("paper_initial_balance"):
-                self.db.set_state("paper_initial_balance", self.wallet.sol_balance)
+            bal = saved_bal if saved_bal is not None else config.paper_balance_sol
+            init_bal = self.db.get_state("paper_initial_balance")
+            if init_bal is None:
+                init_bal = bal
+                self.db.set_state("paper_initial_balance", init_bal)
+            self.wallet = PaperWallet(initial_sol=init_bal, balance_sol=bal)
         else:
             self.wallet = Wallet(config.rpc_url, config.private_key,
                                  config.fallback_rpc_url)
@@ -298,6 +300,8 @@ class MemeBot:
             self.sniper = SniperStrategy(
                 min_sol_liq=config.sniper_min_sol_liq,
                 buy_delay=config.sniper_buy_delay, db=self.db,
+                min_dev_buy_sol=config.sniper_min_dev_buy_sol,
+                require_social=config.require_social,
             )
             self.stream.on_new_token(self._on_new_token)
             log.info("  Sniper strategy enabled")
@@ -405,8 +409,15 @@ class MemeBot:
         recovered = self.risk.recover_positions()
         if recovered:
             log.info(f"  RECOVERED {recovered} positions from last session")
-            # Validate recovered positions against on-chain balances (live only)
-            if not config.paper_trading:
+            if config.paper_trading:
+                for mint, pos in self.risk.positions.items():
+                    self.wallet.restore_position(
+                        mint=mint, symbol=pos.symbol, tokens=pos.tokens,
+                        sol_cost=pos.sol_invested, entry_price=pos.entry_price,
+                        entry_time=pos.entry_time,
+                    )
+            else:
+                # Validate recovered positions against on-chain balances (live only)
                 to_remove = []
                 for mint, pos in list(self.risk.positions.items()):
                     balance = self.wallet.get_token_balance(mint)
@@ -1394,20 +1405,10 @@ class MemeBot:
         if not meta:
             return
 
-        # Get SOL balance change for the wallet
-        tx_msg = tx_data.get("transaction", {}).get("message", {})
-        account_keys = tx_msg.get("accountKeys", [])
-
-        # Find wallet index in account keys
-        wallet_idx = None
-        for i, key in enumerate(account_keys):
-            addr = key.get("pubkey", key) if isinstance(key, dict) else key
-            if addr == wallet:
-                wallet_idx = i
-                break
-
-        if wallet_idx is None:
+        keys = account_keys(tx_data)
+        if wallet not in keys:
             return
+        wallet_idx = keys.index(wallet)
 
         pre_balances = meta.get("preBalances", [])
         post_balances = meta.get("postBalances", [])
@@ -1416,23 +1417,8 @@ class MemeBot:
 
         sol_change = (post_balances[wallet_idx] - pre_balances[wallet_idx]) / 1e9
 
-        # Get token balance changes
-        pre_token = meta.get("preTokenBalances", [])
-        post_token = meta.get("postTokenBalances", [])
-
-        # Build maps of owner -> mint -> balance
-        def token_map(balances):
-            m = {}
-            for b in balances:
-                owner = b.get("owner", "")
-                mint = b.get("mint", "")
-                amount = float(b.get("uiTokenAmount", {}).get("uiAmount", 0) or 0)
-                if owner == wallet and mint:
-                    m[mint] = amount
-            return m
-
-        pre_tokens = token_map(pre_token)
-        post_tokens = token_map(post_token)
+        pre_tokens = owner_token_balances(meta.get("preTokenBalances"), wallet)
+        post_tokens = owner_token_balances(meta.get("postTokenBalances"), wallet)
 
         # Find token changes
         all_mints = set(pre_tokens.keys()) | set(post_tokens.keys())
@@ -1599,6 +1585,9 @@ class MemeBot:
             if self.db and self.db.is_blacklisted(mint):
                 self.graduation.mark_bought(mint)
                 continue
+            if creator and self.db and self.db.is_creator_blacklisted(creator):
+                self.graduation.mark_bought(mint)
+                continue
 
             # Verify the token has DEX liquidity before buying
             try:
@@ -1606,7 +1595,8 @@ class MemeBot:
                 if not token_data:
                     self._post_grad_note(mint, f"  POST-GRAD: {symbol} — no DEX data yet, waiting...")
                     continue
-                if token_data.liquidity_usd < 5000:
+                min_liq = max(self.cfg.min_liquidity_usd, 0)
+                if token_data.liquidity_usd < min_liq:
                     self._post_grad_note(mint, f"  POST-GRAD: {symbol} — low liquidity, waiting...")
                     continue
 
@@ -1961,6 +1951,13 @@ class MemeBot:
         fail_closed = self.cfg.safety_fail_closed
         is_snipe = signal.strategy == "sniper"
 
+        # Persisted creator blacklist check (copy_trade stores the copied wallet,
+        # not the token creator, so never block copied wallets here)
+        if (signal.creator and signal.strategy != "copy_trade"
+                and self.db and self.db.is_creator_blacklisted(signal.creator)):
+            log.warning(f"  Safety FAIL: creator {signal.creator[:8]}... blacklisted — {signal.symbol}")
+            return False
+
         if signal.token_data:
             try:
                 safety = await self.safety.check(
@@ -1998,6 +1995,11 @@ class MemeBot:
         elif not oc.freeze_authority_revoked:
             log.warning(f"  Safety FAIL: freeze authority active — {signal.symbol}")
             self.db.blacklist_token(mint, "freeze authority active")
+            return False
+        elif oc.has_dangerous_extension:
+            ext_warn = "; ".join(oc.warnings[:2]) or "dangerous Token-2022 extension"
+            log.warning(f"  Safety FAIL: {ext_warn} — {signal.symbol}")
+            self.db.blacklist_token(mint, ext_warn)
             return False
 
         if not oc.holders_read_ok:
@@ -2281,15 +2283,19 @@ class MemeBot:
                 else:
                     landed = True
                     if out.sol_delta < 0:
-                        sol_spent = -out.sol_delta
-                        # Subtract known fees so entry price reflects only the
-                        # SOL that bought tokens, not tx overhead.
-                        fee_deduction = out.fee + self.cfg.jito_tip_sol
-                        sol_for_tokens = sol_spent - fee_deduction
+                        tx_sol_spent = -out.sol_delta
+                        # Subtract only this transaction's network fee so entry
+                        # price reflects the SOL that bought tokens. Jito tips
+                        # live in a separate tip_tx (never inside out.sol_delta)
+                        # and are added to total outlay only when the Jito
+                        # bundle actually landed.
+                        sol_for_tokens = tx_sol_spent - out.fee
                         if sol_for_tokens <= 0:
-                            sol_for_tokens = sol_spent
+                            sol_for_tokens = tx_sol_spent
+                        jito_tip = self.cfg.jito_tip_sol if result.via_jito else 0.0
+                        sol_spent = tx_sol_spent + jito_tip
                         log.info(f"  Entry: {sol_spent:.6f} total, "
-                                 f"{fee_deduction:.6f} fees, "
+                                 f"{out.fee + jito_tip:.6f} fees, "
                                  f"{sol_for_tokens:.6f} for tokens")
                     if out.token_delta > 0:
                         tokens = out.token_post
@@ -2812,7 +2818,8 @@ class MemeBot:
                 return "sold", sol, bal, result.sig
             if out.err is None and out.owner_found:
                 self._forget_sell_sigs(mint, result.sigs)
-                return "sold", max(out.sol_delta, 0.0), out.token_post, result.sig
+                jito_tip = self.cfg.jito_tip_sol if result.via_jito else 0.0
+                return "sold", max(out.sol_delta - jito_tip, 0.0), out.token_post, result.sig
             if out.err is None and result.via_lightning:
                 self._lightning_wallet_mismatch(pos.symbol, result.sig)
                 return "unknown", 0.0, None, result.sig
@@ -3007,9 +3014,14 @@ class MemeBot:
             log.info(f"  Copy trade events received: {self._copy_event_count}")
             log.info(f"  Wallet RPC polls: {self._wallet_poll_ok} ok, "
                      f"{self._wallet_poll_fail} failed")
+        trade_events = getattr(self.stream, 'trade_events', 0)
+        feed_cost = (
+            f" (~{trade_events * 1e-6:.4f} SOL billed)"
+            if trade_events > 0 and self.cfg.pumpportal_trade_feed else ""
+        )
         feed = ("REFUSED by PumpPortal (needs PUMPPORTAL_TRADE_FEED=true and a funded API key)"
                 if getattr(self.stream, "trade_feed_rejected", False)
-                else f"{getattr(self.stream, 'trade_events', 0)} events")
+                else f"{trade_events} events{feed_cost}")
         log.info(f"  Trade feed: {feed}")
 
         # Rug detection stats
@@ -3104,6 +3116,8 @@ class MemeBot:
         await self.pump.close()
         await self.jupiter.close()
         await self.onchain.close()
+        if hasattr(self.wallet, "close"):
+            self.wallet.close()
         self.db.close()
         self.notify.close()
         log.info("  Bot stopped")

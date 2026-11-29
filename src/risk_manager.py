@@ -37,6 +37,7 @@ class Position:
     catastrophic_first_seen: float = 0.0  # timestamp when price first hit -50% during grace
     buy_unverified: bool = False    # buy outcome was unknown — tokens not yet seen on-chain
     last_balance_check: float = 0.0  # throttle for on-chain balance reconciliation
+    persisted_peak_price: float = 0.0  # last peak_price flushed to SQLite
 
     @property
     def age_sec(self) -> float: return time.time() - self.entry_time
@@ -128,6 +129,7 @@ class RiskManager:
                 # the buy and resolving it: the tokens are unconfirmed.
                 buy_unverified=bool(extra.get("buy_unverified", False)
                                     or extra.get("pending", False)),
+                persisted_peak_price=row["peak_price"] or 0.0,
             )
             self.positions[pos.mint] = pos
             recovered += 1
@@ -154,6 +156,7 @@ class RiskManager:
 
     def persist(self, pos: Position):
         """Write a position's mutable state to the database."""
+        pos.persisted_peak_price = pos.peak_price
         self.db.update_position(
             pos.mint,
             entry_price=pos.entry_price, entry_sol_price=pos.entry_sol_price,
@@ -319,6 +322,7 @@ class RiskManager:
             graduated=graduated,
             graduated_at=now if (graduated and graduation_grace) else 0.0,
             buy_unverified=buy_unverified,
+            persisted_peak_price=price_usd or 0.0,
         )
         self.positions[mint] = pos
         self.daily_trades += 1
@@ -435,8 +439,13 @@ class RiskManager:
         pnl = pos.pnl_pct(current_price)
         drop = pos.drop_from_peak_pct(current_price)
 
-        # Persist peak price updates
-        if current_price >= pos.peak_price:
+        # Persist meaningful new peak prices (>=1% step) without committing on
+        # every single flat or sub-percent WebSocket tick.
+        if pos.peak_price > pos.persisted_peak_price and (
+            pos.persisted_peak_price <= 0
+            or (pos.peak_price - pos.persisted_peak_price) / pos.persisted_peak_price >= 0.01
+        ):
+            pos.persisted_peak_price = pos.peak_price
             self.db.update_position(mint, peak_price=pos.peak_price)
 
         # Auto-sell timer
