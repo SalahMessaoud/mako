@@ -322,11 +322,21 @@ class GraduationStrategy:
         self._graduated_at: dict[str, float] = {}
         # Tokens ready for post-graduation buy (passed wait period)
         self._ready_to_buy: dict[str, dict] = {}  # mint -> event data
+        # Known token creators (mint -> creator pubkey), never populated from trade events
+        self._creators: dict[str, str] = {}
 
     # pump.fun bonding curve: ~30 virtual SOL at launch, graduates at ~85 real SOL
     VIRTUAL_SOL_AT_LAUNCH = 30.0
     GRADUATION_SOL = 85.0
     MAX_TRACKED = 2000
+
+    def note_creator(self, mint: str, creator: str):
+        """Record a token's actual creator (from new_token or MintPool)."""
+        if not mint or not creator:
+            return
+        if len(self._creators) >= self.MAX_TRACKED:
+            self._creators.clear()
+        self._creators[mint] = creator
 
     def note_curve(self, mint: str, curve_pct: float):
         """Record an ON-CHAIN curve reading for a token.
@@ -356,8 +366,20 @@ class GraduationStrategy:
             return None
         if self.db and self.db.is_blacklisted(mint):
             return None
-        creator_check = event.get("traderPublicKey", "")
-        if creator_check and self.db and self.db.is_creator_blacklisted(creator_check):
+
+        # Only record creator from explicit `creator` field or `new_token` events
+        # (`initialBuy` present, no `txType`). On `token_trade` events,
+        # `traderPublicKey` is the trader who just bought/sold, NOT the creator.
+        event_creator = event.get("creator") or (
+            event.get("traderPublicKey", "")
+            if "initialBuy" in event and "txType" not in event
+            else ""
+        )
+        if event_creator:
+            self.note_creator(mint, event_creator)
+
+        known_creator = self._creators.get(mint, "")
+        if known_creator and self.db and self.db.is_creator_blacklisted(known_creator):
             return None
         if not self.onchain:
             return None
@@ -392,6 +414,7 @@ class GraduationStrategy:
                 self._watching_times.pop(m, None)
                 self.bought.discard(m)
                 self._seen_below.discard(m)
+                self._creators.pop(m, None)
 
         # Detect graduation: the curve is complete AND we watched it get there
         if curve_pct >= 100 and mint not in self._graduated_at:
@@ -401,11 +424,12 @@ class GraduationStrategy:
                 self._watching_times.pop(mint, None)
                 return None
             symbol = event.get("symbol", mint[:8])
-            creator = event.get("traderPublicKey", "")
+            creator = self._creators.get(mint, "")
             self._graduated_at[mint] = time.time()
             self._ready_to_buy[mint] = {
                 "mint": mint,
                 "symbol": symbol,
+                "creator": creator,
                 "traderPublicKey": creator,
                 "marketCapSol": float(event.get("marketCapSol", 0) or 0),
             }

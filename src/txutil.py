@@ -25,7 +25,6 @@ CONFIRMED = "confirmed"
 FAILED = "failed"
 UNKNOWN = "unknown"
 PENDING = "pending"   # internal: RPC answered, signature not seen yet
-REJECTED = "rejected"  # internal: RPC explicitly rejected the fallback send
 
 # A transaction's blockhash is valid for ~150 slots (roughly 60-80s). Past
 # this, a signature the RPC has never seen can no longer land.
@@ -265,22 +264,16 @@ async def confirm_jito_or_rpc(
         return status, False
 
     # PENDING: RPC is reachable and has not seen the tx — the Jito bundle was
-    # likely dropped in the auction. Broadcast the identical signed tx via RPC.
+    # likely dropped in the auction. Broadcast the identical signed tx via RPC
+    # as a best-effort second transport. Even if the RPC refuses this send
+    # (e.g. rate-limited), the original Jito bundle is STILL in flight until
+    # its blockhash expires, so we must keep watching the same signature and
+    # NEVER treat it as unsent.
     log.warning(
         f"  Jito bundle not landed after {window:.1f}s, "
         f"broadcasting same signed tx via RPC: {signature[:16]}..."
     )
-    _sig, accepted = await send_signed_tx(http, rpc_urls, signed_tx)
-    if accepted is False:
-        # Check once in case the Jito bundle landed right as RPC rejected it
-        late = await _signature_status(http, rpc_urls, signature, True)
-        if late == CONFIRMED:
-            tip_landed = (
-                await _signature_status(http, rpc_urls, tip_sig, True) == CONFIRMED
-                if tip_sig else False
-            )
-            return CONFIRMED, tip_landed
-        return REJECTED, False
+    await send_signed_tx(http, rpc_urls, signed_tx)
 
     rem = total_timeout if fallback_full_timeout else max(total_timeout - window, 0.05)
     status2 = await confirm_signature(

@@ -806,6 +806,8 @@ class MemeBot:
 
         # Track for graduation (new tokens with high curve % — buys happen post-graduation)
         if "graduation" in self.strategies_enabled:
+            if creator:
+                self.graduation.note_creator(mint, creator)
             await self.graduation.evaluate_trade(event)
 
     async def _on_new_token(self, event: dict):
@@ -1503,7 +1505,7 @@ class MemeBot:
                     event = {
                         "mint": mint,
                         "symbol": cand.symbol if cand else mint[:8],
-                        "traderPublicKey": cand.creator if cand else "",
+                        "creator": cand.creator if cand else "",
                         "marketCapSol": cand.market_cap_sol if cand else 0,
                         "vSolInBondingCurve": 0,
                     }
@@ -1549,7 +1551,7 @@ class MemeBot:
                     event = {
                         "mint": mint,
                         "symbol": symbol,
-                        "traderPublicKey": cand.creator if cand else "",
+                        "creator": cand.creator if cand else "",
                         "marketCapSol": cand.market_cap_sol if cand else 0,
                         "vSolInBondingCurve": 0,
                     }
@@ -1577,7 +1579,12 @@ class MemeBot:
         for event_data in ready:
             mint = event_data["mint"]
             symbol = event_data.get("symbol", mint[:8])
-            creator = event_data.get("traderPublicKey", "")
+            cand = self.mint_pool.candidates.get(mint)
+            creator = (
+                event_data.get("creator")
+                or (cand.creator if cand else "")
+                or event_data.get("traderPublicKey", "")
+            )
 
             if mint in self.risk.positions or mint in self._closed_mints:
                 self.graduation.mark_bought(mint)
@@ -2097,9 +2104,11 @@ class MemeBot:
 
     def _log_fee_overhead(self):
         """Say up front how much of each position the fixed fees eat."""
-        for name, cap in (("momentum", self.cfg.momentum_max_buy_sol),
-                          ("copy_trade", self.cfg.copy_max_buy_sol),
-                          ("sniper", self.cfg.max_buy_sol)):
+        for name, cap in (
+            ("momentum", min(self.cfg.momentum_max_buy_sol, self.cfg.max_buy_sol)),
+            ("copy_trade", min(self.cfg.copy_max_buy_sol, self.cfg.max_buy_sol)),
+            ("sniper", self.cfg.max_buy_sol),
+        ):
             if name not in self.strategies_enabled or cap <= 0:
                 continue
             tip = self.cfg.jito_tip_sol if self.cfg.use_jito else 0.0

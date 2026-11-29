@@ -20,7 +20,7 @@ from config import (
     PUMPPORTAL_WS_URL, JITO_BUNDLE_URL,
 )
 from txutil import (
-    TradeResult, CONFIRMED, FAILED, UNKNOWN, PENDING, REJECTED,
+    TradeResult, CONFIRMED, FAILED, UNKNOWN, PENDING,
     BLOCKHASH_EXPIRY_SEC, confirm_signature, confirm_jito_or_rpc,
     is_signature_confirmed, send_signed_tx, get_tx_result,
 )
@@ -109,6 +109,7 @@ class PumpPortal:
                 sent = _Sent()
 
             if sent.sig:
+                sigs.append(sent.sig)
                 if sent.via_jito and sent.signed_tx is not None:
                     status, landed_jito = await confirm_jito_or_rpc(
                         self.http, self._rpc_urls, sent.sig, sent.signed_tx,
@@ -116,11 +117,6 @@ class PumpPortal:
                         total_timeout=self.BUY_MAX_WAIT,
                         jito_window=self.JITO_CONFIRM_WINDOW,
                     )
-                    if status == REJECTED:
-                        log.warning(f"  Buy rejected on RPC fallback (attempt {attempt}/{self.MAX_RETRIES})")
-                        if attempt < self.MAX_RETRIES:
-                            await asyncio.sleep(self.RETRY_DELAY * attempt)
-                        continue
                 else:
                     status = await confirm_signature(
                         self.http, self._rpc_urls, sent.sig,
@@ -128,7 +124,6 @@ class PumpPortal:
                     )
                     landed_jito = False
 
-                sigs.append(sent.sig)
                 self._record_tx("buy", mint, sol_amount, sent.sig,
                                 status == CONFIRMED)
                 if status == CONFIRMED:
@@ -188,6 +183,7 @@ class PumpPortal:
                 sent = _Sent()
 
             if sent.sig:
+                sigs.append(sent.sig)
                 if sent.tip_sig:
                     tip_by_sig[sent.sig] = sent.tip_sig
                 if sent.via_jito and sent.signed_tx is not None:
@@ -198,11 +194,6 @@ class PumpPortal:
                         jito_window=self.JITO_CONFIRM_WINDOW,
                         fallback_full_timeout=True,
                     )
-                    if status == REJECTED:
-                        log.warning(f"  Sell rejected on RPC fallback (attempt {attempt}/{self.MAX_RETRIES})")
-                        if attempt < self.MAX_RETRIES:
-                            await asyncio.sleep(self.RETRY_DELAY * attempt)
-                        continue
                 else:
                     status = await confirm_signature(
                         self.http, self._rpc_urls, sent.sig,
@@ -210,7 +201,6 @@ class PumpPortal:
                     )
                     landed_jito = False
 
-                sigs.append(sent.sig)
                 self._record_tx("sell", mint, 0, sent.sig, status == CONFIRMED)
                 if status == CONFIRMED:
                     return TradeResult(

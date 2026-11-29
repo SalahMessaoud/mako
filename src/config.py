@@ -293,11 +293,13 @@ class Config:
                    max(self.nostop_max_stop_pct, stop))
 
     def set_max_buy_sol(self, value: float):
-        """Apply an explicit per-trade SOL cap across all strategies (CLI / Telegram UI)."""
+        """Set the global per-trade SOL ceiling (`max_buy_sol`).
+
+        Strategy-specific caps (`momentum_max_buy_sol`, `graduation_max_buy_sol`,
+        `copy_max_buy_sol`) are bounded above by `max_buy_sol` in `RiskManager.calc_size`,
+        so lowering this caps all strategies without inflating smaller strategy caps.
+        """
         self.max_buy_sol = value
-        self.momentum_max_buy_sol = value
-        self.graduation_max_buy_sol = value
-        self.copy_max_buy_sol = value
 
     def priority_fee_for(self, trade_sol: float, emergency: bool = False) -> float:
         """Priority fee for a pump.fun trade of `trade_sol`.

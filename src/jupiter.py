@@ -9,7 +9,7 @@ from solders.transaction import VersionedTransaction
 from solders.keypair import Keypair
 from config import JUPITER_QUOTE_URL, JUPITER_SWAP_URL, WSOL
 from txutil import (
-    TradeResult, CONFIRMED, FAILED, UNKNOWN, PENDING, REJECTED,
+    TradeResult, CONFIRMED, FAILED, UNKNOWN, PENDING,
     BLOCKHASH_EXPIRY_SEC, confirm_signature, confirm_jito_or_rpc,
     is_signature_confirmed, send_signed_tx,
 )
@@ -78,6 +78,7 @@ class JupiterSwap:
             except Exception as e:
                 log.error(f"  Jupiter sell error (attempt {attempt}): {type(e).__name__}: {e}")
             if sent.sig:
+                sigs.append(sent.sig)
                 if sent.tip_sig:
                     tip_by_sig[sent.sig] = sent.tip_sig
                 if sent.via_jito and sent.signed_tx is not None:
@@ -89,11 +90,6 @@ class JupiterSwap:
                         poll_interval=0.5, backoff=True,
                         fallback_full_timeout=True,
                     )
-                    if status == REJECTED:
-                        log.warning(f"  Jupiter sell rejected on RPC fallback (attempt {attempt}/{self.MAX_RETRIES})")
-                        if attempt < self.MAX_RETRIES:
-                            await asyncio.sleep(self.RETRY_DELAY * attempt)
-                        continue
                 else:
                     status = await confirm_signature(
                         self.http, self._rpc_urls, sent.sig,
@@ -101,7 +97,6 @@ class JupiterSwap:
                     )
                     landed_jito = False
 
-                sigs.append(sent.sig)
                 if status == CONFIRMED:
                     log.info(f"  Jupiter sell confirmed: {sent.sig[:16]}...")
                     return TradeResult(
@@ -158,6 +153,7 @@ class JupiterSwap:
             except Exception as e:
                 log.error(f"  Jupiter buy error (attempt {attempt}): {type(e).__name__}: {e}")
             if sent.sig:
+                sigs.append(sent.sig)
                 if sent.via_jito and sent.signed_tx is not None:
                     status, landed_jito = await confirm_jito_or_rpc(
                         self.http, self._rpc_urls, sent.sig, sent.signed_tx,
@@ -166,11 +162,6 @@ class JupiterSwap:
                         jito_window=self.JITO_CONFIRM_WINDOW,
                         poll_interval=0.5, backoff=True,
                     )
-                    if status == REJECTED:
-                        log.warning(f"  Jupiter buy rejected on RPC fallback (attempt {attempt}/{self.MAX_RETRIES})")
-                        if attempt < self.MAX_RETRIES:
-                            await asyncio.sleep(self.RETRY_DELAY * attempt)
-                        continue
                 else:
                     status = await confirm_signature(
                         self.http, self._rpc_urls, sent.sig,
@@ -178,7 +169,6 @@ class JupiterSwap:
                     )
                     landed_jito = False
 
-                sigs.append(sent.sig)
                 if status == CONFIRMED:
                     log.info(f"  Jupiter buy confirmed: {sent.sig[:16]}...")
                     return TradeResult(

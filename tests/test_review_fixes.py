@@ -257,6 +257,75 @@ class JitoFallbackAndTipTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res.via_jito)
         self.assertEqual(len(rpc_sends), 1)
 
+    async def test_refused_rpc_fallback_never_resends_buy_or_partial_sell(self):
+        # Claude review scenario: Jito queues the bundle, after 4s the RPC
+        # fallback refuses sendTransaction (e.g. -32429 rate limit). Because
+        # the Jito bundle is still in flight, neither a buy nor a 50% partial
+        # sell may start a second attempt, and the signature must be reported.
+        bundles = []
+
+        def handler(method, url, kw):
+            if "trade-local" in url:
+                return FakeResp(200, content=self.raw)
+            if "jito" in url:
+                bundles.append(1)
+                return FakeResp(200, {"result": f"bundle-{len(bundles)}"})
+            if kw.get("content") and "sendTransaction" in kw["content"]:
+                return FakeResp(200, {"error": {"code": -32429, "message": "rate limited"}})
+            if rpc_method(kw) == "getSignatureStatuses":
+                return FakeResp(200, {"result": {"value": [None]}})
+            return FakeResp(200, {"result": None})
+
+        pp = PumpPortal("http://rpc.invalid", keypair=self.kp, use_jito=True)
+        pp.http = FakeHttp(handler)
+        pp.JITO_CONFIRM_WINDOW = 0.01
+        pp.BUY_MAX_WAIT = 0.03
+        pp.SELL_CONFIRM_TIMEOUT = 0.03
+        pp.RETRY_DELAY = 0
+
+        # 1. Buy 0.03 SOL -> exactly 1 bundle submitted, 1 signature reported
+        buy_res = await pp.buy(MINT, 0.03)
+        self.assertEqual(len(bundles), 1, "buy was sent more than once after refused RPC fallback")
+        self.assertTrue(buy_res.failed)  # watched full blockhash lifetime, never landed
+        self.assertEqual(buy_res.sigs, [self.sig])
+        self.assertEqual(buy_res.sig, self.sig)
+
+        # 2. Partial sell 50% (resend_on_timeout=False) -> 1 bundle, unknown, 1 sig reported
+        bundles.clear()
+        sell_res = await pp.sell(MINT, sell_pct=50, resend_on_timeout=False)
+        self.assertEqual(len(bundles), 1, "partial sell was re-sent after refused RPC fallback")
+        self.assertTrue(sell_res.unknown)
+        self.assertEqual(sell_res.sigs, [self.sig])
+        self.assertEqual(sell_res.sig, self.sig)
+
+    async def test_refused_rpc_fallback_catches_late_jito_landing(self):
+        # Jito bundle lands at 5s right after RPC refused the fallback send.
+        rpc_refused = []
+
+        def handler(method, url, kw):
+            if "trade-local" in url:
+                return FakeResp(200, content=self.raw)
+            if "jito" in url:
+                return FakeResp(200, {"result": "bundle-late"})
+            if kw.get("content") and "sendTransaction" in kw["content"]:
+                rpc_refused.append(1)
+                return FakeResp(200, {"error": {"code": -32429, "message": "rate limited"}})
+            if rpc_method(kw) == "getSignatureStatuses":
+                if rpc_refused:
+                    return FakeResp(200, {"result": {"value": [{"confirmationStatus": "confirmed", "err": None}]}})
+                return FakeResp(200, {"result": {"value": [None]}})
+            return FakeResp(200, {"result": None})
+
+        pp = PumpPortal("http://rpc.invalid", keypair=self.kp, use_jito=True)
+        pp.http = FakeHttp(handler)
+        pp.JITO_CONFIRM_WINDOW = 0.01
+        pp.BUY_MAX_WAIT = 0.05
+
+        buy_res = await pp.buy(MINT, 0.03)
+        self.assertTrue(buy_res.confirmed)
+        self.assertTrue(buy_res.via_jito)
+        self.assertEqual(buy_res.sigs, [self.sig])
+
     async def test_resolve_buy_and_verify_sell_jito_tip_accounting(self):
         with tempfile.TemporaryDirectory() as d:
             bot = make_live_bot(d, use_jito=False, jito_tip_sol=0.001)
@@ -371,13 +440,61 @@ class ConfigAndBlacklistWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sniper", Config().strategy)
         self.assertNotIn("multi", Config().strategy)
 
-    def test_set_max_buy_sol_updates_all_strategy_caps(self):
-        cfg = make_config()
-        cfg.set_max_buy_sol(0.09)
-        self.assertEqual(cfg.max_buy_sol, 0.09)
-        self.assertEqual(cfg.momentum_max_buy_sol, 0.09)
-        self.assertEqual(cfg.graduation_max_buy_sol, 0.09)
-        self.assertEqual(cfg.copy_max_buy_sol, 0.09)
+    def test_max_buy_sol_acts_as_a_ceiling_without_inflating_smaller_strategy_caps(self):
+        with tempfile.TemporaryDirectory() as d:
+            bot = MemeBot(make_config(), db_path=os.path.join(d, "cap.db"))
+            # Default caps: momentum=0.03, graduation=0.04, copy_trade=0.02
+            # Setting global ceiling to 0.05 must NOT raise momentum or copy_trade to 0.05
+            bot.cfg.set_max_buy_sol(0.05)
+            self.assertEqual(bot.cfg.momentum_max_buy_sol, 0.03)
+            self.assertEqual(bot.cfg.copy_max_buy_sol, 0.02)
+            self.assertLessEqual(bot.risk.calc_size(10.0, 1.0, "momentum"), 0.03)
+            self.assertLessEqual(bot.risk.calc_size(10.0, 1.0, "copy_trade"), 0.02)
+            self.assertLessEqual(bot.risk.calc_size(10.0, 1.0, "sniper"), 0.05)
+
+            # Lowering global ceiling to 0.01 caps EVERY strategy at 0.01
+            bot.cfg.set_max_buy_sol(0.01)
+            for strat in ("momentum", "graduation", "copy_trade", "sniper"):
+                self.assertAlmostEqual(bot.risk.calc_size(10.0, 1.0, strat), 0.01)
+            bot.db.close()
+
+    async def test_graduation_tracks_real_creator_not_random_token_trade_buyer(self):
+        with tempfile.TemporaryDirectory() as d:
+            bot = MemeBot(make_config(strategy="graduation"), db_path=os.path.join(d, "g.db"))
+            pct = {"v": 90.0}
+
+            class StubOc:
+                async def get_bonding_curve_pct(self, _m):
+                    return pct["v"]
+
+            grad = GraduationStrategy(None, min_curve_pct=85, onchain=StubOc(), db=bot.db)
+            bot.db.blacklist_creator("BlacklistedTrader", "not the creator")
+            bot.db.blacklist_creator("BadCreator", "real rugger")
+
+            # 1. Token created by GoodCreator, then BlacklistedTrader buys on token_trade:
+            #    must NOT be blocked, and graduate candidate must record GoodCreator!
+            grad.note_creator(MINT, "GoodCreator")
+            await grad.evaluate_trade({
+                "mint": MINT, "symbol": "GOOD", "txType": "buy",
+                "traderPublicKey": "BlacklistedTrader", "vSolInBondingCurve": 108,
+            })
+            self.assertIn(MINT, grad.watching)
+            pct["v"] = 100.0
+            await grad.evaluate_trade({
+                "mint": MINT, "symbol": "GOOD", "txType": "buy",
+                "traderPublicKey": "RandomLastBuyer", "vSolInBondingCurve": 115,
+            })
+            self.assertEqual(grad._ready_to_buy[MINT]["creator"], "GoodCreator")
+            self.assertEqual(grad._ready_to_buy[MINT]["traderPublicKey"], "GoodCreator")
+
+            # 2. Token created by BadCreator IS blocked
+            pct["v"] = 92.0
+            await grad.evaluate_trade({
+                "mint": MINT + "BAD", "symbol": "BAD", "initialBuy": 1e9,
+                "traderPublicKey": "BadCreator", "vSolInBondingCurve": 110,
+            })
+            self.assertNotIn(MINT + "BAD", grad.watching)
+            bot.db.close()
 
     async def test_db_creator_blacklist_blocks_sniper_graduation_and_safety_gate_but_not_copy_wallet(self):
         with tempfile.TemporaryDirectory() as d:
@@ -465,12 +582,14 @@ class TelegramUIFixesTests(unittest.IsolatedAsyncioTestCase):
             bot.tg_ui._toggle_strategy("momentum")
             self.assertIn("momentum", bot.strategies_enabled)
 
-            # Max Buy setting updates all strategy caps
+            # Max Buy setting updates global ceiling without inflating smaller strategy caps
             await bot.tg_ui.handle_event({
                 "type": "callback", "chat_id": "123", "callback_id": "c1",
-                "message_id": 42, "data": "sv_mb_0.05",
+                "message_id": 42, "data": "sv_mb_0.01",
             })
-            self.assertEqual(bot.cfg.momentum_max_buy_sol, 0.05)
+            self.assertEqual(bot.cfg.max_buy_sol, 0.01)
+            self.assertEqual(bot.cfg.momentum_max_buy_sol, 0.03)
+            self.assertAlmostEqual(bot.risk.calc_size(10.0, 1.0, "momentum"), 0.01)
 
             # Home screen renders asynchronously without error
             await bot.tg_ui.handle_event({

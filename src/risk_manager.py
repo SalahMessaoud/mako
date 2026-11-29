@@ -250,13 +250,13 @@ class RiskManager:
         """
         total = sum(p.sol_invested for p in self.positions.values()) + reserved_sol
         remaining = self.cfg.max_portfolio_sol - total
-        # Strategy-specific size caps
+        # Strategy-specific size caps, bounded above by global max_buy_sol ceiling
         if strategy == "momentum":
-            cap = self.cfg.momentum_max_buy_sol
+            cap = min(self.cfg.momentum_max_buy_sol, self.cfg.max_buy_sol)
         elif strategy == "graduation":
-            cap = self.cfg.graduation_max_buy_sol
+            cap = min(self.cfg.graduation_max_buy_sol, self.cfg.max_buy_sol)
         elif strategy == "copy_trade":
-            cap = self.cfg.copy_max_buy_sol
+            cap = min(self.cfg.copy_max_buy_sol, self.cfg.max_buy_sol)
         else:
             cap = self.cfg.max_buy_sol
         base = min(cap, sol_balance * 0.15, remaining)
