@@ -351,6 +351,20 @@ class Token2022ExtensionTests(unittest.IsolatedAsyncioTestCase):
             r = await self._analyzer(raw).analyze(MINT)
             self.assertTrue(r.has_dangerous_extension, f"ext_type={ext_type} was not flagged")
 
+    async def test_dusted_system_pda_with_empty_data_is_treated_as_graduated(self):
+        # Found against live mainnet BONK PDA: 1-lamport SystemProgram account
+        # returns data=["", "base64"] and used to make is_graduated() return False.
+        def handler(m, u, kw):
+            return FakeResp(200, {"result": {"value": {
+                "owner": "11111111111111111111111111111111",
+                "data": ["", "base64"],
+            }}})
+
+        oc = OnChainAnalyzer("http://rpc.invalid")
+        oc.http = FakeHttp(handler)
+        self.addAsyncCleanup(oc.close)
+        self.assertIs(await oc.is_graduated(str(Pubkey.default())), True)
+
 
 class ConfigAndBlacklistWiringTests(unittest.IsolatedAsyncioTestCase):
     def test_default_strategy_excludes_sniper(self):

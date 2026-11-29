@@ -244,15 +244,19 @@ class OnChainAnalyzer:
             if not info:
                 return True   # RPC answered: no bonding curve account
 
+            owner = info.get("owner")
+            if owner and owner != PUMP_PROGRAM:
+                return True   # Dusted / non-pump account at PDA — not on bonding curve
+
             data = info.get("data", [])
-            if not data:
+            if not data or not data[0]:
                 return True
 
             raw = base64.b64decode(data[0])
             if len(raw) > 48:
                 complete = raw[48]
                 return bool(complete)
-            return False
+            return True
         except RpcUnavailable:
             log.debug(f"is_graduated: RPC unavailable for {mint[:8]}")
             return None
