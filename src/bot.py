@@ -22,6 +22,7 @@ from strategies import (
 )
 from notifications import Notifier
 from telegram_ui import TelegramUI
+from signal_logger import SignalShadowLogger
 from txutil import TradeResult, account_keys, owner_token_balances, parse_tx_outcome
 
 log = logging.getLogger(__name__)
@@ -60,22 +61,86 @@ class MintPool:
         self._total_buys: dict[str, int] = {}  # mint -> total buy count
         self._total_buy_sol: dict[str, float] = {}  # mint -> total SOL bought
         self._total_trades: dict[str, int] = {}  # mint -> all trades (buys + sells)
+        # Trajectory tracking for shadow analytics & entry diagnostics:
+        # mint -> [(timestamp, virtual_sol), ...] sampled at >=5s spacing
+        self._curve_history: dict[str, list[tuple[float, float]]] = {}
+        # mint -> (peak_virtual_sol, peak_timestamp)
+        self._peak_vsol: dict[str, tuple[float, float]] = {}
 
     def add(self, event: dict):
         mint = event.get("mint", "")
         if not mint:
             return
+        now = time.time()
+        v_sol = float(event.get("vSolInBondingCurve", 0) or 0)
         self.candidates[mint] = MintCandidate(
             mint=mint,
-            time=time.time(),
+            time=now,
             initial_buy_lamports=float(event.get("initialBuy", 0) or 0),
             market_cap_sol=float(event.get("marketCapSol", 0) or 0),
             creator=event.get("traderPublicKey", ""),
             symbol=event.get("symbol", "???"),
-            v_sol=float(event.get("vSolInBondingCurve", 0) or 0),
+            v_sol=v_sol,
         )
+        if v_sol > 0:
+            self.record_curve_sample(mint, v_sol, now=now)
         if len(self.candidates) > 600:
             self._prune()
+
+    def record_curve_sample(self, mint: str, v_sol: float, now: float | None = None):
+        """Record an on-chain virtual-SOL sample for 2m run-up and peak drawdown math."""
+        if not mint or v_sol <= 0:
+            return
+        t = now if now is not None else time.time()
+        peak = self._peak_vsol.get(mint)
+        if peak is None or v_sol >= peak[0]:
+            self._peak_vsol[mint] = (v_sol, t)
+        hist = self._curve_history.get(mint)
+        if hist is None:
+            self._curve_history[mint] = [(t, v_sol)]
+            return
+        if not hist or (t - hist[-1][0]) >= 5.0:
+            hist.append((t, v_sol))
+            if len(hist) > 48:
+                del hist[:-48]
+
+    def get_price_trajectory(
+        self, mint: str, current_vsol: float, now: float | None = None
+    ) -> tuple[float | None, float, float]:
+        """Compute `(runup_2m_pct, drawdown_peak_pct, sec_since_peak)` from curve history.
+
+        On a constant-product bonding curve (`v_sol * v_tokens = k`), token price
+        in SOL scales with `v_sol ** 2`.
+        """
+        t = now if now is not None else time.time()
+        if current_vsol <= 0:
+            return None, 0.0, 0.0
+
+        # 1. Price run-up over ~2 minutes (accept sample in [45s, 180s] closest to 120s)
+        runup_2m_pct: float | None = None
+        hist = self._curve_history.get(mint, ())
+        best_vsol = 0.0
+        best_dist = 9999.0
+        for s_ts, s_vsol in hist:
+            dt = t - s_ts
+            if 45.0 <= dt <= 180.0 and s_vsol > 0:
+                dist = abs(dt - 120.0)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_vsol = s_vsol
+        if best_vsol > 0:
+            runup_2m_pct = ((current_vsol / best_vsol) ** 2 - 1.0) * 100.0
+
+        # 2. Drawdown from highest observed curve price and time since peak
+        peak = self._peak_vsol.get(mint)
+        if not peak or peak[0] <= 0 or current_vsol >= peak[0]:
+            drawdown_pct = 0.0
+            sec_since_peak = 0.0
+        else:
+            drawdown_pct = (1.0 - (current_vsol / peak[0]) ** 2) * 100.0
+            sec_since_peak = max(t - peak[1], 0.0)
+
+        return runup_2m_pct, drawdown_pct, sec_since_peak
 
     def record_buyer(self, mint: str, buyer: str, sol_amount: float = 0):
         """Record a buy event for buyer uniqueness tracking."""
@@ -119,6 +184,8 @@ class MintPool:
             self._total_buys.pop(m, None)
             self._total_buy_sol.pop(m, None)
             self._total_trades.pop(m, None)
+            self._curve_history.pop(m, None)
+            self._peak_vsol.pop(m, None)
 
     def get_best_candidates(self, count: int = 30, min_age: int = 120,
                             prefer_young: bool = False) -> list[str]:
@@ -246,6 +313,7 @@ class MemeBot:
         self.onchain = OnChainAnalyzer(config.rpc_url, config.fallback_rpc_url)
         self.safety = SafetyChecker(config, onchain=self.onchain)
         self.risk = RiskManager(config, db=self.db)
+        self.shadow_logger = SignalShadowLogger(self.db, enabled=config.signal_shadow_log)
         self.notify = Notifier(config.telegram_bot_token, config.telegram_chat_id)
         self.tg_ui = TelegramUI(self)
         self._notified_candidates: set[str] = set()
@@ -542,6 +610,12 @@ class MemeBot:
                     self.db.set_state("heartbeat", int(time.time()))
                     if not self.cfg.paper_trading:
                         self.db.set_state("live_balance", await self._sol_balance())
+
+                    # Evaluate due +1m / +5m / +15m passive signal outcomes (batched)
+                    try:
+                        await self.shadow_logger.evaluate_due(self.onchain, self.market)
+                    except Exception as e:
+                        log.debug(f"  Shadow logger eval error: {e}")
 
                     # Clean expired discovery subscriptions
                     if self._discovery_subs:
@@ -1050,24 +1124,63 @@ class MemeBot:
                 continue
 
             evaluated += 1
+            now_ts = time.time()
+            self.mint_pool.record_curve_sample(mint, state.virtual_sol, now=now_ts)
+            if hasattr(self, "graduation"):
+                if cand.creator:
+                    self.graduation.note_creator(mint, cand.creator)
+                self.graduation.note_curve(mint, state.pct)
+
             # Keep the stored reading until it is old enough to compare
             # against; replacing it every cycle would leave nothing to
             # compare with when cycles run faster than CURVE_OBS_MIN_SEC.
             prev_obs = self._curve_obs.get(mint)
-            if prev_obs is None or time.time() - prev_obs[0] >= self.CURVE_OBS_MIN_SEC:
-                self._curve_obs[mint] = (time.time(), state.virtual_sol)
+            if prev_obs is None or now_ts - prev_obs[0] >= self.CURVE_OBS_MIN_SEC:
+                self._curve_obs[mint] = (now_ts, state.virtual_sol)
 
             # ── Compute momentum signals ─────────────────────
-            age_sec = time.time() - cand.time
+            age_sec = now_ts - cand.time
             age_min = age_sec / 60
 
             # Curve growth: compare current virtual SOL to creation-time
             growth_pct = ((state.virtual_sol - cand.v_sol) / cand.v_sol) * 100
+            growth_rate = growth_pct / max(age_min, 0.5)
+            runup_2m_pct, dd_pct, sec_peak = self.mint_pool.get_price_trajectory(
+                mint, state.virtual_sol, now=now_ts
+            )
+
+            def _shadow(kind: str, detail: str = "", conf: float = 0.0,
+                        emitted: bool = False, st=state):
+                p0 = (st.virtual_sol / (st.virtual_tokens / 1e6)) if st.virtual_tokens > 0 else 0.0
+                pmult = ((st.virtual_sol / cand.v_sol) ** 2) if cand.v_sol > 0 else 0.0
+                cg = ((st.virtual_sol - cand.v_sol) / cand.v_sol) * 100 if cand.v_sol > 0 else 0.0
+                self.shadow_logger.record_candidate(
+                    mint=mint,
+                    symbol=cand.symbol,
+                    strategy="momentum",
+                    outcome_kind=kind,
+                    detail=detail,
+                    age_sec=age_sec,
+                    v_sol_0=st.virtual_sol,
+                    real_sol_0=st.real_sol,
+                    curve_pct_0=st.pct,
+                    price_sol_0=p0,
+                    curve_growth_pct=cg,
+                    price_mult_launch=pmult,
+                    runup_2m_pct=runup_2m_pct,
+                    drawdown_peak_pct=dd_pct,
+                    sec_since_peak=sec_peak,
+                    growth_rate=growth_rate,
+                    tx_count_5m=tx_count,
+                    confidence=conf,
+                    is_emitted_signal=emitted,
+                )
 
             # Hard minimum: skip tokens below minimum curve growth
-            growth_rate = growth_pct / max(age_min, 0.5)
             if growth_pct < self.cfg.min_momentum_curve_growth:
                 skipped_reasons["low_growth"] += 1
+                if growth_pct >= 8 or state.real_sol >= 5:
+                    _shadow("near_miss", f"growth={growth_pct:.0f}%<{self.cfg.min_momentum_curve_growth:.0f}%")
                 if growth_pct >= 8:
                     log.info(f"  NEAR-MISS: {cand.symbol} | growth={growth_pct:.0f}% | "
                              f"rate={growth_rate:.0f}%/m | SOL={state.real_sol:.1f} | "
@@ -1077,6 +1190,7 @@ class MemeBot:
             # Hard minimum: require sustained growth rate (filters whale-only pumps)
             if growth_rate < self.cfg.min_momentum_growth_rate:
                 skipped_reasons["low_growth"] += 1
+                _shadow("filtered_rate", f"rate={growth_rate:.1f}%/m<{self.cfg.min_momentum_growth_rate:g}")
                 log.info(f"  FILTERED-RATE: {cand.symbol} | rate={growth_rate:.1f}%/m "
                          f"(need {self.cfg.min_momentum_growth_rate}) | "
                          f"growth={growth_pct:.0f}% | age={age_min:.1f}m")
@@ -1087,6 +1201,7 @@ class MemeBot:
             max_growth_for_age = age_min * self.cfg.peaked_age_multiplier
             if growth_pct > max_growth_for_age and age_min > 3:
                 skipped_reasons["peaked"] = skipped_reasons.get("peaked", 0) + 1
+                _shadow("filtered_peaked", f"age_cap {growth_pct:.0f}%>{max_growth_for_age:.0f}%")
                 log.info(f"  AGE-CAP: {cand.symbol} | growth={growth_pct:.0f}% > "
                          f"cap={max_growth_for_age:.0f}% (age={age_min:.1f}m × {self.cfg.peaked_age_multiplier:.0f}) | "
                          f"SOL={state.real_sol:.1f}")
@@ -1095,6 +1210,7 @@ class MemeBot:
             # Hard minimum: skip tokens below minimum SOL in curve
             if state.real_sol < self.cfg.min_momentum_sol_in_curve:
                 skipped_reasons["low_growth"] += 1
+                _shadow("filtered_sol", f"sol={state.real_sol:.1f}<{self.cfg.min_momentum_sol_in_curve:g}")
                 log.info(f"  FILTERED-SOL: {cand.symbol} | SOL={state.real_sol:.1f} (need {self.cfg.min_momentum_sol_in_curve}) | "
                          f"growth={growth_pct:.0f}% | txs={tx_count}")
                 continue
@@ -1102,6 +1218,7 @@ class MemeBot:
             # Hard minimum: skip tokens below minimum tx count
             if tx_count < self.cfg.min_momentum_txns:
                 skipped_reasons["low_growth"] += 1
+                _shadow("filtered_txn", f"txs={tx_count}<{self.cfg.min_momentum_txns}")
                 log.info(f"  FILTERED-TXN: {cand.symbol} | txs={tx_count} (need {self.cfg.min_momentum_txns}) | "
                          f"SOL={state.real_sol:.1f} | growth={growth_pct:.0f}%")
                 continue
@@ -1145,6 +1262,7 @@ class MemeBot:
             # ── Absolute growth (penalize peaked tokens) ──
             if growth_pct >= self.cfg.peaked_growth_cap_pct:
                 skipped_reasons["peaked"] = skipped_reasons.get("peaked", 0) + 1
+                _shadow("filtered_peaked", f"peaked {growth_pct:.0f}%>={self.cfg.peaked_growth_cap_pct:.0f}%")
                 log.info(f"  PEAKED: {cand.symbol} | growth={growth_pct:.0f}% >= "
                          f"{self.cfg.peaked_growth_cap_pct:.0f}% | "
                          f"SOL={state.real_sol:.1f} | curve={state.pct:.0f}%")
@@ -1187,12 +1305,14 @@ class MemeBot:
                 # Micro-buy detection: avg < 0.01 SOL = likely wash trading
                 if avg_sol < 0.01 and total_buys >= 15:
                     skipped_reasons["sybil"] = skipped_reasons.get("sybil", 0) + 1
+                    _shadow("filtered_sybil", f"micro_buy avg={avg_sol:.4f}")
                     log.info(f"  SYBIL-MICRO: {cand.symbol} | avg={avg_sol:.4f} SOL/buy "
                              f"({total_buys} buys) — likely volume inflation")
                     continue
                 elif uniq_ratio < 0.30:
                     # Hard block: same wallets buying repeatedly
                     skipped_reasons["sybil"] = skipped_reasons.get("sybil", 0) + 1
+                    _shadow("filtered_sybil", f"uniq={uniq_count}/{total_buys}")
                     log.info(f"  SYBIL: {cand.symbol} | unique={uniq_count}/{total_buys} "
                              f"({uniq_ratio:.0%}) — likely wash trading")
                     continue
@@ -1236,10 +1356,12 @@ class MemeBot:
                 obs_age = (time.time() - prev_obs[0]) if prev_obs else None
                 if obs_age is None or obs_age < self.CURVE_OBS_MIN_SEC \
                         or obs_age > self.CURVE_OBS_MAX_SEC:
+                    _shadow("filtered_2pt", "no_prior_obs", conf=confidence)
                     log.info(f"  2PT-WAIT: {cand.symbol} — no earlier reading to "
                              f"compare with yet")
                     continue
                 if state.virtual_sol <= prev_obs[1]:
+                    _shadow("filtered_2pt", f"flat {prev_obs[1]:.1f}->{state.virtual_sol:.1f}", conf=confidence)
                     log.info(f"  2PT-FAIL: {cand.symbol} — no growth in {obs_age:.0f}s "
                              f"({prev_obs[1]:.2f}→{state.virtual_sol:.2f} SOL)")
                     continue
@@ -1248,15 +1370,21 @@ class MemeBot:
                 await asyncio.sleep(2)
                 state2 = await self.onchain.get_bonding_curve_state(mint)
                 if not state2 or state2.complete:
+                    _shadow("filtered_2pt", "recheck_missing_or_grad", conf=confidence)
                     log.info(f"  2PT-FAIL: {cand.symbol} — no state or graduated on recheck")
                     continue
                 delta_sol = state2.virtual_sol - first_sol
                 if delta_sol < 0:
+                    _shadow("filtered_2pt", f"declining {first_sol:.1f}->{state2.virtual_sol:.1f}", conf=confidence, st=state2)
                     log.info(f"  2PT-FAIL: {cand.symbol} — curve declining "
                              f"({first_sol:.2f}→{state2.virtual_sol:.2f} SOL)")
                     continue
                 # Use the fresher state for price estimation
                 state = state2
+                self.mint_pool.record_curve_sample(mint, state.virtual_sol)
+                runup_2m_pct, dd_pct, sec_peak = self.mint_pool.get_price_trajectory(
+                    mint, state.virtual_sol
+                )
 
                 # Estimate price for paper trading
                 if state.virtual_tokens > 0:
@@ -1265,12 +1393,14 @@ class MemeBot:
                 else:
                     mcap_sol = state.real_sol * 3
 
+                sig_reason = "PIPELINE | " + " | ".join(reasons)
+                _shadow("emitted", sig_reason, conf=confidence, emitted=True, st=state)
                 signals.append(Signal(
                     mint=mint,
                     symbol=cand.symbol,
                     strategy="momentum",
                     confidence=confidence,
-                    reason="PIPELINE | " + " | ".join(reasons),
+                    reason=sig_reason,
                     raw_event={"marketCapSol": mcap_sol, "mint": mint},
                     creator=cand.creator,
                 ))
@@ -1284,6 +1414,7 @@ class MemeBot:
                     )
             else:
                 skipped_reasons["low_score"] += 1
+                _shadow("low_score", f"conf={confidence:.2f}<{self.cfg.min_momentum_confidence:.2f}", conf=confidence)
 
         # Forget readings for tokens that have left the pool
         if len(self._curve_obs) > 500:
@@ -1300,6 +1431,8 @@ class MemeBot:
 
         # Sort by confidence, take top 3
         signals.sort(key=lambda s: s.confidence, reverse=True)
+        for dropped in signals[3:]:
+            self.shadow_logger.note_gate_outcome(dropped.mint, "dropped_rank", "outside top 3")
         return signals[:3]
 
     # ══════════════════════════════════════════════════════════
@@ -1470,99 +1603,123 @@ class MemeBot:
     # ══════════════════════════════════════════════════════════
 
     async def _run_graduation_poll(self):
-        """Poll MintPool candidates for near-graduation tokens.
+        """Poll MintPool candidates for near-graduation tokens via batched RPC.
 
-        Tracks tokens approaching graduation so the post-graduation
-        buyer can catch them once they migrate to PumpSwap.
+        Uses `getMultipleAccounts` (1 RPC call for up to 100 candidates, starting
+        at 30s old) instead of sequential per-mint calls, catching fast runners
+        before they complete the curve while avoiding RPC rate limits.
         """
         if not hasattr(self, 'graduation'):
             return
 
-        # Get older candidates (2-20 min) — these have had time to accumulate
-        candidates = self.mint_pool.get_best_candidates(count=30, min_age=120)
+        candidates = self.mint_pool.get_best_candidates(count=100, min_age=30)
         if not candidates:
+            return
+
+        to_check = []
+        for mint in candidates:
+            if mint in self.risk.positions or mint in self.graduation.bought:
+                continue
+            if mint in self.graduation._graduated_at:
+                continue
+            if self.db and self.db.is_blacklisted(mint):
+                continue
+            cand = self.mint_pool.candidates.get(mint)
+            if cand and cand.creator and self.db and self.db.is_creator_blacklisted(cand.creator):
+                continue
+            to_check.append(mint)
+
+        if not to_check:
+            return
+
+        try:
+            states = await self.onchain.get_bonding_curve_states_batch(to_check)
+        except Exception as e:
+            log.debug(f"  Grad batch poll error: {e}")
             return
 
         checked = 0
         near_grad = 0
-        for mint in candidates[:25]:
-            if mint in self.risk.positions or mint in self.graduation.bought:
+        for mint in to_check:
+            st = states.get(mint)
+            if not st:
                 continue
-            if self.db and self.db.is_blacklisted(mint):
+            if not st.complete and st.virtual_sol > 0:
+                self.mint_pool.record_curve_sample(mint, st.virtual_sol)
+            curve_pct = 100.0 if st.complete else st.pct
+            if curve_pct <= 0:
                 continue
 
-            try:
-                curve_pct = await self.onchain.get_bonding_curve_pct(mint)
-                if curve_pct <= 0:
-                    continue
-                checked += 1
-                self.graduation.note_curve(mint, curve_pct)
+            checked += 1
+            cand = self.mint_pool.candidates.get(mint)
+            symbol = cand.symbol if cand else mint[:8]
+            creator = cand.creator if cand else ""
+            mcap = cand.market_cap_sol if cand else 0.0
 
-                if curve_pct >= self.graduation.min_curve:
-                    near_grad += 1
-                    # Feed into graduation strategy for tracking
-                    cand = self.mint_pool.candidates.get(mint)
-                    event = {
-                        "mint": mint,
-                        "symbol": cand.symbol if cand else mint[:8],
-                        "creator": cand.creator if cand else "",
-                        "marketCapSol": cand.market_cap_sol if cand else 0,
-                        "vSolInBondingCurve": 0,
-                    }
-                    await self.graduation.evaluate_trade(event)
-            except Exception as e:
-                log.debug(f"  Grad poll error for {mint[:8]}: {e}")
+            newly_grad = self.graduation.observe_curve_state(
+                mint=mint, curve_pct=curve_pct,
+                symbol=symbol, creator=creator, mcap_sol=mcap,
+            )
+            if curve_pct >= self.graduation.min_curve and mint in self.graduation.watching:
+                near_grad += 1
+            if newly_grad:
+                self.notify.graduation_alert(symbol, mint, curve_pct)
+                log.info(f"  GRAD-POLL: {symbol} graduated at {curve_pct:.1f}% — "
+                         f"queued for post-graduation buy")
 
         if checked > 0:
-            log.info(f"  Grad poll: checked {checked} candidates, "
+            log.info(f"  Grad poll: checked {checked} candidates (batched), "
                      f"{near_grad} near graduation (>={self.graduation.min_curve}%)")
 
     async def _run_graduation_hot_poll(self):
-        """Fast-poll tokens at 80%+ — detect graduation events for post-grad buy."""
+        """Fast-poll tokens at 80%+ in a single batched RPC call and run post-grad buys."""
         if not hasattr(self, 'graduation'):
             return
 
-        hot_mints = self.graduation.get_hot_list()
-        if not hot_mints:
-            return
+        hot_mints = [
+            m for m in self.graduation.get_hot_list()[:50]
+            if m not in self.risk.positions
+            and m not in self.graduation.bought
+            and m not in self.graduation._graduated_at
+        ]
 
-        for mint in hot_mints[:10]:
-            if mint in self.risk.positions or mint in self.graduation.bought:
-                continue
+        if hot_mints:
             try:
-                curve_pct = await self.onchain.get_bonding_curve_pct(mint)
+                # Evict 8s curve cache for hot mints so 3s hot-poll reads fresh state
+                cache = getattr(self.onchain, "_curve_cache", None)
+                if isinstance(cache, dict):
+                    for m in hot_mints:
+                        cache.pop(m, None)
+                states = await self.onchain.get_bonding_curve_states_batch(hot_mints)
+            except Exception as e:
+                log.debug(f"  Grad hot batch poll error: {e}")
+                states = {}
+
+            for mint in hot_mints:
+                st = states.get(mint)
+                if not st:
+                    continue
+                if not st.complete and st.virtual_sol > 0:
+                    self.mint_pool.record_curve_sample(mint, st.virtual_sol)
+                curve_pct = 100.0 if st.complete else st.pct
                 if curve_pct <= 0:
-                    self.graduation.watching.pop(mint, None)
-                    self.graduation._watching_times.pop(mint, None)
                     continue
 
-                # Update the watching dict
-                self.graduation.note_curve(mint, curve_pct)
-                self.graduation.watching[mint] = curve_pct
-                self.graduation._watching_times[mint] = time.time()
+                cand = self.mint_pool.candidates.get(mint)
+                symbol = cand.symbol if cand else mint[:8]
+                creator = (cand.creator if cand else "") or self.graduation._creators.get(mint, "")
+                mcap = cand.market_cap_sol if cand else 0.0
 
-                # Detect graduation (100% curve = bonding curve complete).
-                # Only for tokens we saw below 100% ourselves.
-                if (curve_pct >= 100 and mint not in self.graduation._graduated_at
-                        and mint in self.graduation._seen_below):
-                    cand = self.mint_pool.candidates.get(mint)
-                    symbol = cand.symbol if cand else mint[:8]
+                newly_grad = self.graduation.observe_curve_state(
+                    mint=mint, curve_pct=curve_pct,
+                    symbol=symbol, creator=creator, mcap_sol=mcap,
+                )
+                if newly_grad:
                     self.notify.graduation_alert(symbol, mint, curve_pct)
-                    event = {
-                        "mint": mint,
-                        "symbol": symbol,
-                        "creator": cand.creator if cand else "",
-                        "marketCapSol": cand.market_cap_sol if cand else 0,
-                        "vSolInBondingCurve": 0,
-                    }
-                    # This will register the graduation in the strategy
-                    await self.graduation.evaluate_trade(event)
                     log.info(f"  GRAD-HOT: {symbol} graduated at {curve_pct:.1f}% — "
                              f"queued for post-graduation buy")
-            except Exception as e:
-                log.debug(f"  Grad hot poll error for {mint[:8]}: {e}")
 
-        # Check for post-graduation buys ready to execute
+        # Always check for post-graduation buys ready to execute (even if hot list is empty)
         await self._run_post_graduation_buy()
 
     async def _run_post_graduation_buy(self):
@@ -1878,6 +2035,7 @@ class MemeBot:
             await asyncio.sleep(delay)
         # Notify-only mode: log the signal and notify via Telegram, but don't trade
         if self.cfg.notify_only:
+            self.shadow_logger.note_gate_outcome(signal.mint, "notify_only", signal.reason[:80])
             log.info(f"  [NOTIFY-ONLY] Would buy {signal.symbol} ({signal.confidence:.0%}) — {signal.reason}")
             self.notify.send(
                 f"📋 <b>SIGNAL</b> (no trade)\n"
@@ -1925,6 +2083,7 @@ class MemeBot:
                                    wallet=signal.creator,
                                    reserved_sol=reserved_sol)
         if size < 0.005:
+            self.shadow_logger.note_gate_outcome(mint, "blocked_risk", f"size={size:.4f}<0.005")
             return
 
         # Risk check (includes cooldown)
@@ -1939,6 +2098,25 @@ class MemeBot:
                          f"{signal.confidence:.0%} >= {self.cfg.cooldown_exempt_confidence:.0%}")
             else:
                 log.info(f"  Risk block: {reason}")
+                self.shadow_logger.note_gate_outcome(mint, "blocked_risk", reason)
+                return
+
+        # Fee-drag position floor: block micro-sized positions (e.g. shrunk by
+        # loss streaks) when fixed priority + Jito fees eat too much of the stake.
+        if self.cfg.max_roundtrip_fee_pct > 0 and self.cfg.max_fee_pct_of_trade > 0:
+            via_jup = (signal.strategy == "graduation" and self.cfg.use_jupiter)
+            rt_fee = self.cfg.roundtrip_fixed_fee_sol(size, jupiter=via_jup)
+            rt_fee_pct = (rt_fee / size * 100.0) if size > 0 else 100.0
+            if rt_fee_pct > self.cfg.max_roundtrip_fee_pct:
+                log.info(
+                    f"  Fee-drag block: {signal.symbol} size {size:.4f} SOL has "
+                    f"~{rt_fee:.4f} SOL round-trip fixed fees ({rt_fee_pct:.1f}% > "
+                    f"{self.cfg.max_roundtrip_fee_pct:g}% max)"
+                )
+                self.shadow_logger.note_gate_outcome(
+                    mint, "blocked_fee",
+                    f"size={size:.4f} rt_fee={rt_fee_pct:.1f}%>{self.cfg.max_roundtrip_fee_pct:g}%",
+                )
                 return
 
         self._reserved[mint] = size
@@ -2127,6 +2305,7 @@ class MemeBot:
 
         # Safety check (DexScreener + on-chain)
         if not await self._safety_gate(signal):
+            self.shadow_logger.note_gate_outcome(mint, "blocked_safety", "safety_gate")
             return
 
         # Pre-entry creator balance check — large SOL balance = dump risk
@@ -2136,6 +2315,9 @@ class MemeBot:
                 if creator_bal is not None and creator_bal > 50:
                     log.warning(f"  Safety FAIL: creator {signal.creator[:12]}... "
                                 f"holds {creator_bal:.1f} SOL — dump risk — {signal.symbol}")
+                    self.shadow_logger.note_gate_outcome(
+                        mint, "blocked_safety", f"creator_bal={creator_bal:.1f}"
+                    )
                     return
             except Exception:
                 pass  # Non-blocking — proceed if check fails
@@ -2186,6 +2368,7 @@ class MemeBot:
 
         # Start rug monitoring if position was opened
         if mint in self.risk.positions:
+            self.shadow_logger.note_gate_outcome(mint, "traded", f"size={size:.4f}")
             await self._on_position_opened(mint, signal.creator)
 
     async def _live_buy(self, signal: Signal, size: float, auto_sell_sec: int):
@@ -3017,6 +3200,9 @@ class MemeBot:
 
         # Discovery pipeline stats
         log.info(f"  Mint pool: {self.mint_pool.size} tokens")
+        if self.shadow_logger.enabled:
+            log.info(f"  Shadow signals: {self.shadow_logger.logged_count} logged, "
+                     f"{self.shadow_logger.evaluated_count} horizon evals")
 
         # Copy trade stats
         if "copy_trade" in self.strategies_enabled:

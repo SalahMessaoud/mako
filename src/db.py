@@ -99,8 +99,48 @@ class Database:
                 cooldown_until REAL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS signal_outcomes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mint TEXT NOT NULL,
+                symbol TEXT DEFAULT '',
+                strategy TEXT DEFAULT 'momentum',
+                outcome_kind TEXT NOT NULL,
+                detail TEXT DEFAULT '',
+                timestamp REAL NOT NULL,
+                age_sec REAL DEFAULT 0,
+                v_sol_0 REAL DEFAULT 0,
+                real_sol_0 REAL DEFAULT 0,
+                curve_pct_0 REAL DEFAULT 0,
+                price_sol_0 REAL DEFAULT 0,
+                curve_growth_pct REAL DEFAULT 0,
+                price_mult_launch REAL DEFAULT 0,
+                runup_2m_pct REAL,
+                drawdown_peak_pct REAL DEFAULT 0,
+                sec_since_peak REAL DEFAULT 0,
+                growth_rate REAL DEFAULT 0,
+                tx_count_5m INTEGER DEFAULT 0,
+                confidence REAL DEFAULT 0,
+                eval_1m_at REAL,
+                price_sol_1m REAL,
+                real_sol_1m REAL,
+                grad_1m INTEGER,
+                ret_1m_pct REAL,
+                eval_5m_at REAL,
+                price_sol_5m REAL,
+                real_sol_5m REAL,
+                grad_5m INTEGER,
+                ret_5m_pct REAL,
+                eval_15m_at REAL,
+                price_sol_15m REAL,
+                real_sol_15m REAL,
+                grad_15m INTEGER,
+                ret_15m_pct REAL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_trades_timestamp ON trades(timestamp);
             CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy);
+            CREATE INDEX IF NOT EXISTS idx_signal_outcomes_ts ON signal_outcomes(timestamp);
+            CREATE INDEX IF NOT EXISTS idx_signal_outcomes_mint ON signal_outcomes(mint);
         """)
         self.conn.commit()
 
@@ -416,6 +456,107 @@ class Database:
             ).fetchone()
         return row is not None
 
+    # ── Signal Shadow Outcomes ────────────────────────────────
+
+    def log_signal_outcome(
+        self,
+        mint: str,
+        symbol: str,
+        strategy: str,
+        outcome_kind: str,
+        detail: str = "",
+        timestamp: float | None = None,
+        age_sec: float = 0.0,
+        v_sol_0: float = 0.0,
+        real_sol_0: float = 0.0,
+        curve_pct_0: float = 0.0,
+        price_sol_0: float = 0.0,
+        curve_growth_pct: float = 0.0,
+        price_mult_launch: float = 0.0,
+        runup_2m_pct: float | None = None,
+        drawdown_peak_pct: float = 0.0,
+        sec_since_peak: float = 0.0,
+        growth_rate: float = 0.0,
+        tx_count_5m: int = 0,
+        confidence: float = 0.0,
+    ) -> int:
+        ts = time.time() if timestamp is None else timestamp
+        with self._lock:
+            cur = self.conn.execute("""
+                INSERT INTO signal_outcomes (
+                    mint, symbol, strategy, outcome_kind, detail, timestamp,
+                    age_sec, v_sol_0, real_sol_0, curve_pct_0, price_sol_0,
+                    curve_growth_pct, price_mult_launch, runup_2m_pct,
+                    drawdown_peak_pct, sec_since_peak, growth_rate,
+                    tx_count_5m, confidence
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                mint, symbol, strategy, outcome_kind, detail, ts,
+                age_sec, v_sol_0, real_sol_0, curve_pct_0, price_sol_0,
+                curve_growth_pct, price_mult_launch, runup_2m_pct,
+                drawdown_peak_pct, sec_since_peak, growth_rate,
+                tx_count_5m, confidence,
+            ))
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def update_signal_gate(self, row_id: int, outcome_kind: str, detail: str = ""):
+        with self._lock:
+            self.conn.execute(
+                "UPDATE signal_outcomes SET outcome_kind = ?, detail = ? WHERE id = ?",
+                (outcome_kind, detail, row_id),
+            )
+            self.conn.commit()
+
+    _SIGNAL_HORIZON_COLS = {
+        "1m": ("eval_1m_at", "price_sol_1m", "real_sol_1m", "grad_1m", "ret_1m_pct"),
+        "5m": ("eval_5m_at", "price_sol_5m", "real_sol_5m", "grad_5m", "ret_5m_pct"),
+        "15m": ("eval_15m_at", "price_sol_15m", "real_sol_15m", "grad_15m", "ret_15m_pct"),
+    }
+
+    def get_pending_signal_outcomes(self, horizon: str, min_age_sec: float,
+                                    limit: int = 200) -> list[dict]:
+        cols = self._SIGNAL_HORIZON_COLS[horizon]
+        eval_col = cols[0]
+        cutoff = time.time() - min_age_sec
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT id, mint, timestamp, price_sol_0 FROM signal_outcomes "
+                f"WHERE {eval_col} IS NULL AND timestamp <= ? "
+                f"ORDER BY timestamp ASC LIMIT ?",
+                (cutoff, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_signal_horizon(
+        self,
+        row_id: int,
+        horizon: str,
+        eval_at: float,
+        price_sol: float | None,
+        real_sol: float | None,
+        graduated: int | None,
+        ret_pct: float | None,
+    ):
+        eval_c, price_c, rsol_c, grad_c, ret_c = self._SIGNAL_HORIZON_COLS[horizon]
+        with self._lock:
+            self.conn.execute(
+                f"UPDATE signal_outcomes SET {eval_c} = ?, {price_c} = ?, "
+                f"{rsol_c} = ?, {grad_c} = ?, {ret_c} = ? WHERE id = ?",
+                (eval_at, price_sol, real_sol, graduated, ret_pct, row_id),
+            )
+            self.conn.commit()
+
+    def get_signal_outcomes(self, hours: float = 24.0, limit: int = 5000) -> list[dict]:
+        since = time.time() - hours * 3600
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM signal_outcomes WHERE timestamp >= ? "
+                "ORDER BY timestamp DESC LIMIT ?",
+                (since, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     # ── Cleanup ───────────────────────────────────────────────
 
     def close(self):
@@ -432,6 +573,10 @@ class Database:
             self.conn.execute(
                 "DELETE FROM creator_blacklist WHERE added_at < ?",
                 (time.time() - 30 * 86400,)
+            )
+            self.conn.execute(
+                "DELETE FROM signal_outcomes WHERE timestamp < ?",
+                (time.time() - max(days, 14) * 86400,)
             )
             self.conn.commit()
         log.info(f"Cleaned data older than {days} days")

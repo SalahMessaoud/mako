@@ -359,6 +359,68 @@ class GraduationStrategy:
         real = max(vsol - self.VIRTUAL_SOL_AT_LAUNCH, 0)
         return min(real / self.GRADUATION_SOL * 100, 100)
 
+    def observe_curve_state(
+        self,
+        mint: str,
+        curve_pct: float,
+        symbol: str = "",
+        creator: str = "",
+        mcap_sol: float = 0.0,
+    ) -> bool:
+        """Ingest a known on-chain `curve_pct` reading (e.g. from batched RPC).
+
+        Returns True iff a fresh graduation (`seen_below` -> `>=100%`) was
+        newly detected on this call.
+        """
+        if not mint or mint in self.bought or curve_pct <= 0:
+            return False
+        if self.db and self.db.is_blacklisted(mint):
+            return False
+        if creator:
+            self.note_creator(mint, creator)
+        known_creator = self._creators.get(mint, "")
+        if known_creator and self.db and self.db.is_creator_blacklisted(known_creator):
+            return False
+
+        self.note_curve(mint, curve_pct)
+        if curve_pct < self.min_curve:
+            return False
+
+        self.watching[mint] = curve_pct
+        self._watching_times[mint] = time.time()
+
+        # Periodic cleanup of stale entries (not seen in 10 minutes)
+        if len(self.watching) > 500:
+            cutoff = time.time() - 600
+            stale = [m for m, t in self._watching_times.items() if t < cutoff]
+            for m in stale:
+                self.watching.pop(m, None)
+                self._watching_times.pop(m, None)
+                self.bought.discard(m)
+                self._seen_below.discard(m)
+                self._creators.pop(m, None)
+
+        # Detect graduation: the curve is complete AND we watched it get there
+        if curve_pct >= 100 and mint not in self._graduated_at:
+            if mint not in self._seen_below:
+                # Already graduated before we ever saw it — not a fresh one.
+                self.watching.pop(mint, None)
+                self._watching_times.pop(mint, None)
+                return False
+            sym = symbol or mint[:8]
+            self._graduated_at[mint] = time.time()
+            self._ready_to_buy[mint] = {
+                "mint": mint,
+                "symbol": sym,
+                "creator": known_creator,
+                "traderPublicKey": known_creator,
+                "marketCapSol": float(mcap_sol or 0),
+            }
+            log.info(f"  GRAD-DETECTED: {sym} graduated — waiting for pool to establish")
+            return True
+
+        return False
+
     async def evaluate_trade(self, event: dict) -> Signal | None:
         """Track tokens approaching graduation. Does NOT emit buy signals directly."""
         mint = event.get("mint", "")
@@ -398,43 +460,13 @@ class GraduationStrategy:
         if curve_pct <= 0:
             return None   # unreadable: an estimate is not evidence
 
-        self.note_curve(mint, curve_pct)
-        if curve_pct < self.min_curve:
-            return None
-
-        self.watching[mint] = curve_pct
-        self._watching_times[mint] = time.time()
-
-        # Periodic cleanup of stale entries (not seen in 10 minutes)
-        if len(self.watching) > 500:
-            cutoff = time.time() - 600
-            stale = [m for m, t in self._watching_times.items() if t < cutoff]
-            for m in stale:
-                self.watching.pop(m, None)
-                self._watching_times.pop(m, None)
-                self.bought.discard(m)
-                self._seen_below.discard(m)
-                self._creators.pop(m, None)
-
-        # Detect graduation: the curve is complete AND we watched it get there
-        if curve_pct >= 100 and mint not in self._graduated_at:
-            if mint not in self._seen_below:
-                # Already graduated before we ever saw it — not a fresh one.
-                self.watching.pop(mint, None)
-                self._watching_times.pop(mint, None)
-                return None
-            symbol = event.get("symbol", mint[:8])
-            creator = self._creators.get(mint, "")
-            self._graduated_at[mint] = time.time()
-            self._ready_to_buy[mint] = {
-                "mint": mint,
-                "symbol": symbol,
-                "creator": creator,
-                "traderPublicKey": creator,
-                "marketCapSol": float(event.get("marketCapSol", 0) or 0),
-            }
-            log.info(f"  GRAD-DETECTED: {symbol} graduated — waiting for pool to establish")
-
+        self.observe_curve_state(
+            mint=mint,
+            curve_pct=curve_pct,
+            symbol=event.get("symbol", mint[:8]),
+            creator=known_creator,
+            mcap_sol=float(event.get("marketCapSol", 0) or 0),
+        )
         return None  # Never buy directly — post-graduation poll handles it
 
     def get_post_graduation_candidates(self, min_wait: float = 60,

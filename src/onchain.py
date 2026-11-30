@@ -289,8 +289,10 @@ class OnChainAnalyzer:
             log.debug(f"get_recent_tx_count error for {mint[:8]}: {e}")
             return 0
 
-    async def get_bonding_curve_states_batch(self, mints: list[str]) -> dict[str, BondingCurveState]:
-        """Batch version — fetch all bonding curve states in one getMultipleAccounts call."""
+    async def get_bonding_curve_states_batch(
+        self, mints: list[str], bypass_cache: bool = False
+    ) -> dict[str, BondingCurveState]:
+        """Batch version — fetch all bonding curve states via getMultipleAccounts (chunked <=100)."""
         try:
             from solders.pubkey import Pubkey
             pump_pk = Pubkey.from_string(PUMP_PROGRAM)
@@ -300,8 +302,8 @@ class OnChainAnalyzer:
             uncached_pdas = []
             uncached_mints = []
 
-            for mint in mints:
-                if mint in self._curve_cache:
+            for mint in dict.fromkeys(mints):
+                if not bypass_cache and mint in self._curve_cache:
                     ts, cached = self._curve_cache[mint]
                     if time.time() - ts < self._curve_cache_ttl:
                         result_map[mint] = cached
@@ -320,54 +322,56 @@ class OnChainAnalyzer:
             if not uncached_pdas:
                 return result_map
 
-            # Single RPC call for all uncached
-            rpc_result = await self._rpc_call("getMultipleAccounts", [
-                uncached_pdas,
-                {"encoding": "base64", "commitment": "confirmed"},
-            ])
-
-            if not rpc_result or "value" not in rpc_result:
-                return result_map
-
+            # Solana getMultipleAccounts accepts at most 100 pubkeys per call
             now = time.time()
-            for i, account in enumerate(rpc_result["value"]):
-                mint = uncached_mints[i]
-                if not account:
+            for start in range(0, len(uncached_pdas), 100):
+                pda_chunk = uncached_pdas[start : start + 100]
+                mint_chunk = uncached_mints[start : start + 100]
+                rpc_result = await self._rpc_call("getMultipleAccounts", [
+                    pda_chunk,
+                    {"encoding": "base64", "commitment": "confirmed"},
+                ])
+                if not rpc_result or "value" not in rpc_result:
                     continue
 
-                data = account.get("data", [])
-                if not data:
-                    continue
-
-                try:
-                    raw = base64.b64decode(data[0])
-                    if len(raw) < 49:
+                for i, account in enumerate(rpc_result["value"]):
+                    mint = mint_chunk[i]
+                    if not account:
                         continue
 
-                    v_tokens = struct.unpack_from("<Q", raw, 8)[0]
-                    v_sol = struct.unpack_from("<Q", raw, 16)[0]
-                    r_tokens = struct.unpack_from("<Q", raw, 24)[0]
-                    r_sol = struct.unpack_from("<Q", raw, 32)[0]
-                    complete = bool(raw[48]) if len(raw) > 48 else False
+                    data = account.get("data", [])
+                    if not data or not data[0]:
+                        continue
 
-                    GRADUATION_SOL = 85.0
-                    sol_in_curve = r_sol / 1e9
-                    pct = min((sol_in_curve / GRADUATION_SOL) * 100, 100.0)
-                    if complete:
-                        pct = 100.0
+                    try:
+                        raw = base64.b64decode(data[0])
+                        if len(raw) < 49:
+                            continue
 
-                    state = BondingCurveState(
-                        virtual_sol=v_sol / 1e9,
-                        real_sol=sol_in_curve,
-                        virtual_tokens=v_tokens,
-                        real_tokens=r_tokens,
-                        complete=complete,
-                        pct=pct,
-                    )
-                    result_map[mint] = state
-                    self._curve_cache[mint] = (now, state)
-                except Exception:
-                    continue
+                        v_tokens = struct.unpack_from("<Q", raw, 8)[0]
+                        v_sol = struct.unpack_from("<Q", raw, 16)[0]
+                        r_tokens = struct.unpack_from("<Q", raw, 24)[0]
+                        r_sol = struct.unpack_from("<Q", raw, 32)[0]
+                        complete = bool(raw[48]) if len(raw) > 48 else False
+
+                        GRADUATION_SOL = 85.0
+                        sol_in_curve = r_sol / 1e9
+                        pct = min((sol_in_curve / GRADUATION_SOL) * 100, 100.0)
+                        if complete:
+                            pct = 100.0
+
+                        state = BondingCurveState(
+                            virtual_sol=v_sol / 1e9,
+                            real_sol=sol_in_curve,
+                            virtual_tokens=v_tokens,
+                            real_tokens=r_tokens,
+                            complete=complete,
+                            pct=pct,
+                        )
+                        result_map[mint] = state
+                        self._curve_cache[mint] = (now, state)
+                    except Exception:
+                        continue
 
             # Evict stale cache entries
             if len(self._curve_cache) > 200:

@@ -7,6 +7,7 @@ Usage:
     python status.py pnl               # P&L breakdown by strategy (--hours N)
     python status.py wallets           # Wallet scores (--min-score N)
     python status.py strategies        # Per-strategy 1h/6h/24h performance
+    python status.py signals           # Shadow signal +1m/+5m/+15m outcomes (--hours N)
     python status.py log               # Tail bot.log (--lines N, --filter STR)
 """
 
@@ -15,6 +16,7 @@ import json
 import os
 import re
 import sqlite3
+import statistics
 import sys
 import time
 
@@ -497,6 +499,171 @@ def cmd_log(args):
     print()
 
 
+def _fmt_med(vals: list[float]) -> str:
+    if not vals:
+        return f"{DIM}—{RESET}"
+    return format_pct(statistics.median(vals))
+
+
+def _summarize_signal_bucket(label: str, bucket_rows: list) -> list[str]:
+    n_total = len(bucket_rows)
+    r1 = [r["ret_1m_pct"] for r in bucket_rows if r["ret_1m_pct"] is not None]
+    r5 = [r["ret_5m_pct"] for r in bucket_rows if r["ret_5m_pct"] is not None]
+    r15 = [r["ret_15m_pct"] for r in bucket_rows if r["ret_15m_pct"] is not None]
+
+    if r5:
+        mean_5m = format_pct(sum(r5) / len(r5))
+        wins = sum(1 for v in r5 if v >= 15.0)
+        wr_val = wins / len(r5) * 100.0
+        wr_col = GREEN if wr_val >= 40 else (YELLOW if wr_val >= 25 else RED)
+        win_str = f"{wr_col}{wr_val:.0f}%{RESET} ({wins}/{len(r5)})"
+        rugs = sum(1 for v in r5 if v <= -50.0)
+        rug_val = rugs / len(r5) * 100.0
+        rug_col = RED if rug_val >= 30 else (YELLOW if rug_val >= 15 else GREEN)
+        rug_str = f"{rug_col}{rug_val:.0f}%{RESET}"
+    else:
+        mean_5m = f"{DIM}—{RESET}"
+        win_str = f"{DIM}—{RESET}"
+        rug_str = f"{DIM}—{RESET}"
+
+    eval_grad = [
+        1 if ((r["grad_5m"] or 0) == 1 or (r["grad_15m"] or 0) == 1) else 0
+        for r in bucket_rows
+        if r["ret_5m_pct"] is not None or r["ret_15m_pct"] is not None
+    ]
+    grad_str = (
+        f"{CYAN}{sum(eval_grad) / len(eval_grad) * 100:.0f}%{RESET}"
+        if eval_grad else f"{DIM}—{RESET}"
+    )
+
+    return [
+        label,
+        str(n_total),
+        _fmt_med(r1),
+        _fmt_med(r5),
+        mean_5m,
+        _fmt_med(r15),
+        win_str,
+        rug_str,
+        grad_str,
+    ]
+
+
+def cmd_signals(args):
+    """Passive shadow signal outcomes (+1m / +5m / +15m) bucketed by entry features."""
+    conn = require_db(args.db)
+    try:
+        table_exists = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='signal_outcomes'"
+        ).fetchone()
+        if not table_exists:
+            print(f"\n  {DIM}No signal_outcomes table in {args.db} yet.{RESET}\n")
+            return
+
+        since = time.time() - args.hours * 3600
+        query = "SELECT * FROM signal_outcomes WHERE timestamp > ?"
+        params: list = [since]
+        if args.strategy:
+            query += " AND strategy = ?"
+            params.append(args.strategy)
+        query += " ORDER BY timestamp DESC"
+        rows = conn.execute(query, params).fetchall()
+
+        title = f"Shadow Signal Outcomes (last {args.hours}h)"
+        if args.strategy:
+            title += f" — {args.strategy}"
+        print(f"\n{BOLD}{CYAN}  {title}{RESET}")
+        print(f"{DIM}{'─' * 78}{RESET}")
+
+        if not rows:
+            print(f"  {DIM}No shadow signals recorded in the last {args.hours}h.{RESET}\n")
+            return
+
+        n_1m = sum(1 for r in rows if r["ret_1m_pct"] is not None)
+        n_5m = sum(1 for r in rows if r["ret_5m_pct"] is not None)
+        n_15m = sum(1 for r in rows if r["ret_15m_pct"] is not None)
+        print(
+            f"  Logged: {BOLD}{len(rows)}{RESET} candidates  |  "
+            f"Evaluated: +1m={n_1m}, +5m={n_5m}, +15m={n_15m}  |  "
+            f"Win threshold: >+15% at +5m"
+        )
+
+        headers = [
+            "Bucket", "N", "+1m Med", "+5m Med", "+5m Mean",
+            "+15m Med", "Win>+15%(5m)", "Rug<-50%(5m)", "Grad%",
+        ]
+
+        # 1. By Gate / Filter Outcome
+        kind_order = [
+            "traded", "emitted", "notify_only", "dropped_rank",
+            "blocked_safety", "blocked_fee", "blocked_risk",
+            "filtered_2pt", "low_score", "filtered_txn", "filtered_sol",
+            "filtered_peaked", "filtered_rate", "filtered_sybil", "near_miss",
+        ]
+        by_kind: dict[str, list] = {}
+        for r in rows:
+            k = r["outcome_kind"] or "unknown"
+            by_kind.setdefault(k, []).append(r)
+        ordered_kinds = [k for k in kind_order if k in by_kind] + [
+            k for k in sorted(by_kind) if k not in kind_order
+        ]
+        print(f"\n{BOLD}  1. By Gate / Filter Outcome{RESET}")
+        print_table(
+            headers,
+            [_summarize_signal_bucket(k, by_kind[k]) for k in ordered_kinds],
+            indent=2,
+        )
+
+        # 2. By Token Age at Evaluation
+        age_buckets = [
+            ("<3m", lambda r: (r["age_sec"] or 0) < 180),
+            ("3-6m", lambda r: 180 <= (r["age_sec"] or 0) < 360),
+            ("6-10m", lambda r: 360 <= (r["age_sec"] or 0) < 600),
+            ("10m+", lambda r: (r["age_sec"] or 0) >= 600),
+        ]
+        print(f"\n{BOLD}  2. By Token Age{RESET}")
+        age_rows = []
+        for label, pred in age_buckets:
+            sub = [r for r in rows if pred(r)]
+            if sub:
+                age_rows.append(_summarize_signal_bucket(label, sub))
+        print_table(headers, age_rows, indent=2)
+
+        # 3. By 2-Minute Price Run-Up
+        runup_buckets = [
+            ("<50%", lambda r: r["runup_2m_pct"] is not None and r["runup_2m_pct"] < 50),
+            ("50-150%", lambda r: r["runup_2m_pct"] is not None and 50 <= r["runup_2m_pct"] < 150),
+            ("150-300%", lambda r: r["runup_2m_pct"] is not None and 150 <= r["runup_2m_pct"] < 300),
+            (">300%", lambda r: r["runup_2m_pct"] is not None and r["runup_2m_pct"] >= 300),
+            ("(no 2m hist)", lambda r: r["runup_2m_pct"] is None),
+        ]
+        print(f"\n{BOLD}  3. By Recent 2m Price Run-Up{RESET}")
+        runup_rows = []
+        for label, pred in runup_buckets:
+            sub = [r for r in rows if pred(r)]
+            if sub:
+                runup_rows.append(_summarize_signal_bucket(label, sub))
+        print_table(headers, runup_rows, indent=2)
+
+        # 4. By Pullback from Peak Price (Shake-Out Check)
+        dd_buckets = [
+            ("At peak (<5% dd)", lambda r: (r["drawdown_peak_pct"] or 0) < 5),
+            ("Pullback 5-25%", lambda r: 5 <= (r["drawdown_peak_pct"] or 0) < 25),
+            ("Pullback 25-50%", lambda r: 25 <= (r["drawdown_peak_pct"] or 0) < 50),
+            ("Deep (>50% dd)", lambda r: (r["drawdown_peak_pct"] or 0) >= 50),
+        ]
+        print(f"\n{BOLD}  4. By Pullback from Curve Peak{RESET}")
+        dd_rows = []
+        for label, pred in dd_buckets:
+            sub = [r for r in rows if pred(r)]
+            if sub:
+                dd_rows.append(_summarize_signal_bucket(label, sub))
+        print_table(headers, dd_rows, indent=2)
+        print()
+    finally:
+        conn.close()
+
+
 # ── Main ──────────────────────────────────────────────────────────
 
 
@@ -536,6 +703,12 @@ def main():
     p_strat = sub.add_parser("strategies", help="Per-strategy 1h/6h/24h performance")
     add_db(p_strat)
 
+    # signals
+    p_sig = sub.add_parser("signals", help="Passive shadow signal +1m/+5m/+15m outcomes")
+    p_sig.add_argument("--hours", type=float, default=24, help="Lookback hours (default: 24)")
+    p_sig.add_argument("--strategy", type=str, default="", help="Filter by strategy")
+    add_db(p_sig)
+
     # log
     p_log = sub.add_parser("log", help="Tail bot.log with color")
     p_log.add_argument("--lines", type=int, default=50, help="Number of lines to show")
@@ -552,6 +725,7 @@ def main():
         "pnl": cmd_pnl,
         "wallets": cmd_wallets,
         "strategies": cmd_strategies,
+        "signals": cmd_signals,
         "log": cmd_log,
     }
 

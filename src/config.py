@@ -78,6 +78,13 @@ class Config:
     paper_jupiter_fee_sol: float = 0.0005
     # Cap the priority fee at this % of the trade's SOL size (0 = no cap).
     max_fee_pct_of_trade: float = 5.0
+    # Block buys whose 2-leg fixed fees (priority + Jito tip) exceed this % of
+    # position size (prevents loss-streak sizing from shrinking into fee-eaten
+    # micro-trades; 0 = disabled, also disabled when max_fee_pct_of_trade == 0).
+    max_roundtrip_fee_pct: float = 22.0
+    # Passively log every momentum candidate & near-miss and measure +1m/+5m/+15m
+    # forward returns without trading them.
+    signal_shadow_log: bool = True
     strategy: str = "momentum,graduation"
     notify_only: bool = False  # Run pipeline but don't execute trades, just notify
 
@@ -150,7 +157,7 @@ class Config:
     copy_delay_sec: float = 2.0
 
     # Graduation
-    grad_min_curve_pct: float = 75
+    grad_min_curve_pct: float = 70
     grad_buy_at_pct: float = 88
     grad_max_pool_age_min: float = 30.0   # post-graduation buys need a pool this young
     grad_min_txns_5m: int = 5             # ...and real 5-minute trade data
@@ -209,6 +216,8 @@ class Config:
             paper_fee_pct=_safe_float("PAPER_FEE_PCT", "1.5"),
             paper_jupiter_fee_sol=_safe_float("PAPER_JUPITER_FEE_SOL", "0.0005"),
             max_fee_pct_of_trade=_safe_float("MAX_FEE_PCT_OF_TRADE", "5"),
+            max_roundtrip_fee_pct=_safe_float("MAX_ROUNDTRIP_FEE_PCT", "22"),
+            signal_shadow_log=os.getenv("SIGNAL_SHADOW_LOG", "true").lower() == "true",
             strategy=os.getenv("STRATEGY", "momentum,graduation"),
             notify_only=os.getenv("NOTIFY_ONLY", "false").lower() == "true",
             max_buy_sol=_safe_float("MAX_BUY_SOL", "0.05"),
@@ -263,7 +272,7 @@ class Config:
             require_social=os.getenv("REQUIRE_SOCIAL", "false").lower() == "true",
             copy_wallets=wallets,
             copy_delay_sec=_safe_float("COPY_DELAY_SEC", "2"),
-            grad_min_curve_pct=_safe_float("GRAD_MIN_CURVE_PCT", "85"),
+            grad_min_curve_pct=_safe_float("GRAD_MIN_CURVE_PCT", "70"),
             grad_buy_at_pct=_safe_float("GRAD_BUY_AT_PCT", "95"),
             auto_discover_wallets=os.getenv("AUTO_DISCOVER_WALLETS", "true").lower() == "true",
             max_auto_wallets=_safe_int("MAX_AUTO_WALLETS", "10"),
@@ -317,6 +326,13 @@ class Config:
                 cap *= 2
             fee = min(fee, cap)
         return max(fee, 0.0)
+
+    def roundtrip_fixed_fee_sol(self, trade_sol: float, jupiter: bool = False) -> float:
+        """Estimated fixed SOL fees (priority/network + Jito tip) across buy + sell."""
+        per_leg = self.paper_jupiter_fee_sol if jupiter else self.priority_fee_for(trade_sol)
+        if self.use_jito:
+            per_leg += self.jito_tip_sol
+        return 2.0 * max(per_leg, 0.0)
 
     def validate(self) -> list[str]:
         issues = []

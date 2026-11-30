@@ -214,6 +214,9 @@ class FakeOnchain:
             mint_read_ok=True, holders_read_ok=True, creator_read_ok=True)
         self.decimals = 0             # deliberately wrong: must not be used
         self.curve_price_state = None
+        self.curve_states = {}        # mint -> BondingCurveState
+        self.batch_calls = []
+        self.pct_calls = []
 
     async def is_graduated(self, mint):
         return self.graduated
@@ -225,9 +228,19 @@ class FakeOnchain:
         return self.decimals
 
     async def get_bonding_curve_state(self, mint):
+        if mint in self.curve_states:
+            return self.curve_states[mint]
         return self.curve_price_state
 
+    async def get_bonding_curve_states_batch(self, mints):
+        self.batch_calls.append(list(mints))
+        return {m: self.curve_states[m] for m in mints if m in self.curve_states}
+
     async def get_bonding_curve_pct(self, mint):
+        self.pct_calls.append(mint)
+        st = self.curve_states.get(mint)
+        if st:
+            return 100.0 if st.complete else st.pct
         return 0.0
 
     async def get_account_sol_balance(self, pubkey):
@@ -240,10 +253,20 @@ class FakeOnchain:
 class FakeMarket:
     def __init__(self):
         self.token = None
+        self.tokens_by_mint = {}
         self.sol_price = 100.0
 
     async def get_token(self, mint):
+        if mint in self.tokens_by_mint:
+            return self.tokens_by_mint[mint]
         return self.token
+
+    async def get_tokens_batch(self, mints):
+        out = []
+        for m in mints:
+            if m in self.tokens_by_mint:
+                out.append(self.tokens_by_mint[m])
+        return out
 
     async def get_sol_price(self):
         return self.sol_price
@@ -282,6 +305,9 @@ class FakeNotify:
         pass
 
     def graduation_alert(self, *a, **k):
+        pass
+
+    def candidate_alert(self, *a, **k):
         pass
 
     def poll_events(self):
