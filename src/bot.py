@@ -87,11 +87,33 @@ class MintPool:
         if len(self.candidates) > 600:
             self._prune()
 
-    def record_curve_sample(self, mint: str, v_sol: float, now: float | None = None):
+    def record_curve_sample(
+        self,
+        mint: str,
+        v_sol: float,
+        now: float | None = None,
+        real_sol: float | None = None,
+    ):
         """Record an on-chain virtual-SOL sample for 2m run-up and peak drawdown math."""
         if not mint or v_sol <= 0:
             return
         t = now if now is not None else time.time()
+        # On custom-virtual-reserve curves (v_sol_base = v_sol - real_sol > 35 SOL),
+        # PumpPortal's new_token event still reports ~30 SOL. Purge any bogus seed
+        # below the true zero-buy floor so 2m run-up math is never inflated.
+        if real_sol is not None:
+            v_sol_base = v_sol - max(real_sol, 0.0)
+            if v_sol_base > 35.0:
+                floor = v_sol_base * 0.9
+                existing = self._curve_history.get(mint)
+                if existing:
+                    self._curve_history[mint] = [
+                        (ts, vs) for ts, vs in existing if vs >= floor
+                    ]
+                pk = self._peak_vsol.get(mint)
+                if pk and pk[0] < floor:
+                    self._peak_vsol.pop(mint, None)
+
         peak = self._peak_vsol.get(mint)
         if peak is None or v_sol >= peak[0]:
             self._peak_vsol[mint] = (v_sol, t)
@@ -1021,8 +1043,13 @@ class MemeBot:
         signals = []
 
         # ── Stage 1: Get top candidates from scored MintPool ─────
+        stage1_min_age = (
+            max(int(self.cfg.momentum_min_age_sec), 60)
+            if self.cfg.momentum_min_age_sec > 0
+            else 90
+        )
         top_candidates = self.mint_pool.get_best_candidates(
-            count=20, min_age=90, prefer_young=True)
+            count=20, min_age=stage1_min_age, prefer_young=True)
 
         if top_candidates:
             # ── Stage 2: On-chain activity filter (individual RPC calls) ───
@@ -1125,7 +1152,9 @@ class MemeBot:
 
             evaluated += 1
             now_ts = time.time()
-            self.mint_pool.record_curve_sample(mint, state.virtual_sol, now=now_ts)
+            self.mint_pool.record_curve_sample(
+                mint, state.virtual_sol, now=now_ts, real_sol=state.real_sol
+            )
             if hasattr(self, "graduation"):
                 if cand.creator:
                     self.graduation.note_creator(mint, cand.creator)
@@ -1142,8 +1171,19 @@ class MemeBot:
             age_sec = now_ts - cand.time
             age_min = age_sec / 60
 
-            # Curve growth: compare current virtual SOL to creation-time
-            growth_pct = ((state.virtual_sol - cand.v_sol) / cand.v_sol) * 100
+            # True zero-buy virtual SOL baseline from on-chain reserves (`v_sol - real_sol`).
+            # Standard curves have `v_sol_base ≈ 30 SOL` (where `cand.v_sol` also accounts
+            # for any creator dev buy); custom-reserve curves (`v_sol_base > 35 SOL`) use
+            # `v_sol_base` so dead zero-SOL tokens never hallucinate +1000% growth.
+            v_sol_base = max(state.virtual_sol - max(state.real_sol, 0.0), 0.0)
+            launch_vsol = (
+                max(cand.v_sol, v_sol_base)
+                if abs(v_sol_base - 30.0) <= 3.0
+                else max(v_sol_base, 1e-6)
+            )
+
+            # Curve growth: compare current virtual SOL to launch baseline
+            growth_pct = ((state.virtual_sol - launch_vsol) / launch_vsol) * 100
             growth_rate = growth_pct / max(age_min, 0.5)
             runup_2m_pct, dd_pct, sec_peak = self.mint_pool.get_price_trajectory(
                 mint, state.virtual_sol, now=now_ts
@@ -1151,9 +1191,12 @@ class MemeBot:
 
             def _shadow(kind: str, detail: str = "", conf: float = 0.0,
                         emitted: bool = False, st=state):
+                # Skip dead zero-SOL curves so status.py medians reflect live curves only
+                if not emitted and st.real_sol < 1.0:
+                    return
                 p0 = (st.virtual_sol / (st.virtual_tokens / 1e6)) if st.virtual_tokens > 0 else 0.0
-                pmult = ((st.virtual_sol / cand.v_sol) ** 2) if cand.v_sol > 0 else 0.0
-                cg = ((st.virtual_sol - cand.v_sol) / cand.v_sol) * 100 if cand.v_sol > 0 else 0.0
+                pmult = ((st.virtual_sol / launch_vsol) ** 2) if launch_vsol > 0 else 0.0
+                cg = ((st.virtual_sol - launch_vsol) / launch_vsol) * 100 if launch_vsol > 0 else 0.0
                 self.shadow_logger.record_candidate(
                     mint=mint,
                     symbol=cand.symbol,
@@ -1175,6 +1218,11 @@ class MemeBot:
                     confidence=conf,
                     is_emitted_signal=emitted,
                 )
+
+            # Minimum token age: skip the <3m launch wipeout window
+            if self.cfg.momentum_min_age_sec > 0 and age_sec < self.cfg.momentum_min_age_sec:
+                skipped_reasons["too_young"] = skipped_reasons.get("too_young", 0) + 1
+                continue
 
             # Hard minimum: skip tokens below minimum curve growth
             if growth_pct < self.cfg.min_momentum_curve_growth:
@@ -1223,27 +1271,47 @@ class MemeBot:
                          f"SOL={state.real_sol:.1f} | growth={growth_pct:.0f}%")
                 continue
 
+            # Recent 2-minute parabolic run-up cap (>135% 2m spikes had 0% WR in live data)
+            if (self.cfg.max_momentum_runup_2m_pct > 0
+                    and runup_2m_pct is not None
+                    and runup_2m_pct > self.cfg.max_momentum_runup_2m_pct):
+                skipped_reasons["runup"] = skipped_reasons.get("runup", 0) + 1
+                _shadow("filtered_runup", f"r2m={runup_2m_pct:.0f}%>{self.cfg.max_momentum_runup_2m_pct:.0f}%")
+                log.info(f"  RUNUP-CAP: {cand.symbol} | 2m_runup={runup_2m_pct:.0f}% > "
+                         f"{self.cfg.max_momentum_runup_2m_pct:.0f}% | SOL={state.real_sol:.1f}")
+                continue
+
+            # Reject curves that have already collapsed >35% off their observed peak
+            if (self.cfg.max_momentum_drawdown_pct > 0
+                    and dd_pct > self.cfg.max_momentum_drawdown_pct):
+                skipped_reasons["collapsed"] = skipped_reasons.get("collapsed", 0) + 1
+                _shadow("filtered_collapsed", f"dd={dd_pct:.0f}%>{self.cfg.max_momentum_drawdown_pct:.0f}%")
+                log.info(f"  COLLAPSED: {cand.symbol} | drawdown={dd_pct:.0f}% > "
+                         f"{self.cfg.max_momentum_drawdown_pct:.0f}% from curve peak")
+                continue
+
             # ── Score the token (rate-based, age-aware) ────────
             score = 0.0
             reasons = []
 
-            # ── Age: strongly favor younger tokens ──
-            # Younger = closer to start of wave 1, less likely peaked
-            if 2 <= age_min <= 4:
+            # ── Age: favor 3-7m tokens that survived the <3m rug window ──
+            if 3 <= age_min <= 7:
                 score += 0.20
-                reasons.append(f"Age: {age_min:.0f}m (early)")
-            elif 4 < age_min <= 6:
-                score += 0.15
                 reasons.append(f"Age: {age_min:.0f}m (prime)")
-            elif 6 < age_min <= 8:
-                score += 0.05
+            elif 7 < age_min <= 10:
+                score += 0.10
                 reasons.append(f"Age: {age_min:.0f}m")
-            elif 8 < age_min <= 10:
-                score -= 0.05
-                reasons.append(f"Age: {age_min:.0f}m (late)")
+            elif age_min < 3:
+                score += 0.05
+                reasons.append(f"Age: {age_min:.1f}m (early)")
             else:
-                score -= 0.15
-                reasons.append(f"Age: {age_min:.0f}m (stale)")
+                score -= 0.10
+                reasons.append(f"Age: {age_min:.0f}m (late)")
+
+            # ── Post-spike shake-out bonus (holding 5-25% off peak) ──
+            if 5.0 <= dd_pct <= 25.0 and sec_peak >= 15.0:
+                score += 0.10
+                reasons.append(f"Pullback -{dd_pct:.0f}%")
 
             # ── Growth RATE (primary signal) ──
             if growth_rate >= 15:
@@ -1645,7 +1713,9 @@ class MemeBot:
             if not st:
                 continue
             if not st.complete and st.virtual_sol > 0:
-                self.mint_pool.record_curve_sample(mint, st.virtual_sol)
+                self.mint_pool.record_curve_sample(
+                    mint, st.virtual_sol, real_sol=st.real_sol
+                )
             curve_pct = 100.0 if st.complete else st.pct
             if curve_pct <= 0:
                 continue
@@ -1728,7 +1798,7 @@ class MemeBot:
             return
 
         ready = self.graduation.get_post_graduation_candidates(
-            min_wait=60, max_wait=300,
+            min_wait=self.cfg.grad_min_wait_sec, max_wait=300,
         )
         if not ready:
             return
@@ -1781,6 +1851,17 @@ class MemeBot:
                 if txns_5m < self.cfg.grad_min_txns_5m:
                     self._post_grad_note(mint, f"  POST-GRAD: {symbol} — too few trades in 5m, waiting...")
                     continue
+
+                # Avoid buying into active post-migration sell waterfalls
+                if self.cfg.grad_min_buy_sell_ratio > 0:
+                    bs_ratio = token_data.buys_5m / max(token_data.sells_5m, 1)
+                    if bs_ratio < self.cfg.grad_min_buy_sell_ratio:
+                        self._post_grad_note(
+                            mint,
+                            f"  POST-GRAD: {symbol} — weak buy/sell flow "
+                            f"({token_data.buys_5m}B/{token_data.sells_5m}S={bs_ratio:.2f}), waiting...",
+                        )
+                        continue
 
                 # Prefer post-dump entries: tokens with negative/low 5m%
                 # have already shed FOMO buyers and found a floor.
@@ -2148,6 +2229,7 @@ class MemeBot:
                 safety = await self.safety.check(
                     signal.token_data, is_snipe=is_snipe,
                     creator=signal.creator,
+                    check_creator_txs=(signal.strategy != "copy_trade"),
                 )
             except Exception as e:
                 log.warning(f"  Safety check exception — skipping trade: {e}")
@@ -2159,6 +2241,14 @@ class MemeBot:
                     return False
                 log.warning(f"  Safety FAIL: {safety.warnings[:3]}")
                 self.db.blacklist_token(mint, "; ".join(safety.warnings[:3]))
+                if (signal.creator and signal.strategy != "copy_trade"
+                        and safety.onchain and safety.onchain.creator_read_ok
+                        and self.cfg.max_creator_tx_count > 0
+                        and safety.onchain.creator_token_count >= self.cfg.max_creator_tx_count):
+                    self.db.blacklist_creator(
+                        signal.creator,
+                        f"serial deployer ({safety.onchain.creator_token_count} txs)",
+                    )
                 return False
             return True
 

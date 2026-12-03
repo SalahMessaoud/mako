@@ -38,7 +38,7 @@ class SafetyChecker:
         self.onchain = onchain
 
     async def check(self, token: TokenData, is_snipe: bool = False,
-                    creator: str = "") -> SafetyResult:
+                    creator: str = "", check_creator_txs: bool = True) -> SafetyResult:
         warnings = []
         scores = {}
 
@@ -101,6 +101,14 @@ class SafetyChecker:
                     passed = False
                 if onchain_result.has_dangerous_extension:
                     passed = False
+                if (creator and check_creator_txs
+                        and onchain_result.creator_read_ok
+                        and self.cfg.max_creator_tx_count > 0
+                        and onchain_result.creator_token_count >= self.cfg.max_creator_tx_count):
+                    passed = False
+                    warnings.append(
+                        f"Serial deployer ({onchain_result.creator_token_count}+ txs)"
+                    )
                 if onchain_result.top_holder_pct > self.cfg.max_top_holder_pct:
                     passed = False
         else:
@@ -122,6 +130,14 @@ class SafetyChecker:
                     passed = False
                 if onchain_result.has_dangerous_extension:
                     passed = False
+                if (creator and check_creator_txs
+                        and onchain_result.creator_read_ok
+                        and self.cfg.max_creator_tx_count > 0
+                        and onchain_result.creator_token_count >= self.cfg.max_creator_tx_count):
+                    passed = False
+                    warnings.append(
+                        f"Serial deployer ({onchain_result.creator_token_count}+ txs)"
+                    )
 
         if self.cfg.require_social and not getattr(token, "has_socials", False):
             passed = False

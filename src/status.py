@@ -597,8 +597,9 @@ def cmd_signals(args):
         kind_order = [
             "traded", "emitted", "notify_only", "dropped_rank",
             "blocked_safety", "blocked_fee", "blocked_risk",
-            "filtered_2pt", "low_score", "filtered_txn", "filtered_sol",
-            "filtered_peaked", "filtered_rate", "filtered_sybil", "near_miss",
+            "filtered_2pt", "low_score", "filtered_runup", "filtered_collapsed",
+            "filtered_txn", "filtered_sol", "filtered_peaked",
+            "filtered_rate", "filtered_sybil", "near_miss",
         ]
         by_kind: dict[str, list] = {}
         for r in rows:

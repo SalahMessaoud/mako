@@ -53,10 +53,10 @@ class RugDetector:
 
         # Config overrides
         self._creator_sell_exit = True
-        self._curve_drop_pct = 40.0
+        self._curve_drop_pct = 45.0
         if config:
             self._creator_sell_exit = getattr(config, 'rug_creator_sell_exit', True)
-            self._curve_drop_pct = getattr(config, 'rug_curve_drop_pct', 40.0)
+            self._curve_drop_pct = getattr(config, 'rug_curve_drop_pct', 45.0)
 
     def start_monitoring(self, mint: str, creator: str, curve_sol: float,
                          graduated: bool = False, curve_pct: float = 0.0):
@@ -236,7 +236,9 @@ class RugDetector:
                              f"({current_sol:.1f} SOL)")
 
             # ── Top holder concentration ──────────────────────
-            if result.top_holder_pct > 60:
+            # On graduated tokens, the #1 token account is the AMM pool vault
+            # (not excluded by _check_holders, which only excludes the bonding curve PDA).
+            if not mon.graduated and result.top_holder_pct > 60:
                 log.info(f"  RUG WARNING: {symbol} — top holder {result.top_holder_pct:.0f}%")
 
         except Exception as e:

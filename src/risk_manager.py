@@ -437,6 +437,7 @@ class RiskManager:
 
         pos.update_peak(current_price)
         pnl = pos.pnl_pct(current_price)
+        peak_pnl = pos.pnl_pct(pos.peak_price)
         drop = pos.drop_from_peak_pct(current_price)
 
         # Persist meaningful new peak prices (>=1% step) without committing on
@@ -521,20 +522,21 @@ class RiskManager:
 
         # Post-graduation wide trailing: after TP2 partial on graduated tokens,
         # use a configurable drop-from-peak threshold (default 35%).
-        if pos.tp2_taken and pnl > 50 and drop <= -self.cfg.graduated_trailing_2_pct:
+        if pos.tp2_taken and drop <= -self.cfg.graduated_trailing_2_pct:
             return "trailing_stop_graduated", 100
 
         # Tighter trailing stop after partial profit taken (protect winners)
         # Graduated tokens get 30% trailing — post-migration volatility is normal
         tight_trail = -30 if pos.graduated else -12
-        if pos.partial_taken and not pos.tp2_taken and pnl > 10 and drop <= tight_trail:
+        if pos.partial_taken and not pos.tp2_taken and drop <= tight_trail:
             return "trailing_stop_tight", 100
 
-        # Trailing stop (activates once position has gained meaningfully)
-        # Graduated tokens get wider trailing (30%) — regular trailing_stop must
-        # not fire before trailing_stop_tight's graduated threshold
+        # Trailing stop: arms once PEAK gain reaches trailing_activate_pct
+        # (checking current `pnl > 20` previously failed to fire whenever a
+        # +35%..+49% winner pulled back 20% to +12%..+19%, riding down to -stop).
         trail_pct = max(self.cfg.trailing_stop_pct, 30) if pos.graduated else self.cfg.trailing_stop_pct
-        if pnl > 20 and drop <= -trail_pct:
+        activate_pct = max(self.cfg.trailing_activate_pct, 40) if pos.graduated else self.cfg.trailing_activate_pct
+        if peak_pnl >= activate_pct and drop <= -trail_pct:
             return "trailing_stop", 100
 
         # Stale position exit: flat after N min = dead money

@@ -117,6 +117,7 @@ class Config:
     take_profit_pct: float = 100.0
     take_profit_2_pct: float = 300.0
     trailing_stop_pct: float = 25.0
+    trailing_activate_pct: float = 30.0  # min peak gain % to arm trailing stop
     partial_take_pct: float = 50.0
     max_hold_minutes: int = 30
     stale_exit_minutes: float = 10.0
@@ -137,6 +138,9 @@ class Config:
     min_momentum_txns: int = 30
     min_momentum_curve_growth: float = 30.0
     min_momentum_growth_rate: float = 8.0  # min %/min curve growth rate
+    momentum_min_age_sec: float = 180.0    # skip <3m launch wipeout window (0 = off)
+    max_momentum_runup_2m_pct: float = 135.0  # cap vertical 2m price spikes (0 = off)
+    max_momentum_drawdown_pct: float = 35.0   # reject collapsed curves >35% off peak (0 = off)
     max_creator_tx_count: int = 80
     min_holder_count: int = 5
     max_daily_trades: int = 30
@@ -159,8 +163,10 @@ class Config:
     # Graduation
     grad_min_curve_pct: float = 70
     grad_buy_at_pct: float = 88
+    grad_min_wait_sec: float = 90.0       # wait for initial migration dump to settle
     grad_max_pool_age_min: float = 30.0   # post-graduation buys need a pool this young
     grad_min_txns_5m: int = 5             # ...and real 5-minute trade data
+    grad_min_buy_sell_ratio: float = 0.85  # skip post-migration sell waterfalls (0 = off)
 
     # Wallet discovery
     auto_discover_wallets: bool = True
@@ -174,7 +180,7 @@ class Config:
     # Rug detection
     rug_detection: bool = True
     rug_creator_sell_exit: bool = True
-    rug_curve_drop_pct: float = 40.0
+    rug_curve_drop_pct: float = 45.0
 
     # Re-entry cooldown
     mint_cooldown_minutes: int = 30
@@ -238,8 +244,10 @@ class Config:
             nostop_multiplier=_safe_float("NOSTOP_MULTIPLIER", "4"),
             nostop_max_stop_pct=_safe_float("NOSTOP_MAX_STOP_PCT", "40"),
             protected_stop_pct=_safe_float("PROTECTED_STOP_PCT", "50"),
+            grad_min_wait_sec=_safe_float("GRAD_MIN_WAIT_SEC", "90"),
             grad_max_pool_age_min=_safe_float("GRAD_MAX_POOL_AGE_MIN", "30"),
             grad_min_txns_5m=_safe_int("GRAD_MIN_TXNS_5M", "5"),
+            grad_min_buy_sell_ratio=_safe_float("GRAD_MIN_BUY_SELL_RATIO", "0.85"),
             wallet_discovery_min_tokens=_safe_int("WALLET_DISCOVERY_MIN_TOKENS", "3"),
             ws_stop_loss_enabled=os.getenv("WS_STOP_LOSS_ENABLED", "false").lower() == "true",
             stop_loss_pct=_safe_float("STOP_LOSS_PCT", "10"),
@@ -247,6 +255,7 @@ class Config:
             take_profit_pct=_safe_float("TAKE_PROFIT_PCT", "100"),
             take_profit_2_pct=_safe_float("TAKE_PROFIT_2_PCT", "300"),
             trailing_stop_pct=_safe_float("TRAILING_STOP_PCT", "25"),
+            trailing_activate_pct=_safe_float("TRAILING_ACTIVATE_PCT", "30"),
             partial_take_pct=_safe_float("PARTIAL_TAKE_PCT", "50"),
             max_hold_minutes=_safe_int("MAX_HOLD_MINUTES", "30"),
             stale_exit_minutes=_safe_float("STALE_EXIT_MINUTES", "10"),
@@ -260,6 +269,9 @@ class Config:
             min_momentum_txns=_safe_int("MIN_MOMENTUM_TXNS", "30"),
             min_momentum_curve_growth=_safe_float("MIN_MOMENTUM_CURVE_GROWTH", "30"),
             min_momentum_growth_rate=_safe_float("MIN_MOMENTUM_GROWTH_RATE", "8"),
+            momentum_min_age_sec=_safe_float("MOMENTUM_MIN_AGE_SEC", "180"),
+            max_momentum_runup_2m_pct=_safe_float("MAX_MOMENTUM_RUNUP_2M_PCT", "135"),
+            max_momentum_drawdown_pct=_safe_float("MAX_MOMENTUM_DRAWDOWN_PCT", "35"),
             max_creator_tx_count=_safe_int("MAX_CREATOR_TX_COUNT", "80"),
             min_holder_count=_safe_int("MIN_HOLDER_COUNT", "5"),
             max_daily_trades=_safe_int("MAX_DAILY_TRADES", "20"),
@@ -282,7 +294,7 @@ class Config:
             wallet_discovery_min_ratio=_safe_float("WALLET_DISCOVERY_MIN_RATIO", "1.15"),
             rug_detection=os.getenv("RUG_DETECTION", "true").lower() == "true",
             rug_creator_sell_exit=os.getenv("RUG_CREATOR_SELL_EXIT", "true").lower() == "true",
-            rug_curve_drop_pct=_safe_float("RUG_CURVE_DROP_PCT", "40"),
+            rug_curve_drop_pct=_safe_float("RUG_CURVE_DROP_PCT", "45"),
             mint_cooldown_minutes=_safe_int("MINT_COOLDOWN_MINUTES", "30"),
             use_jupiter=os.getenv("USE_JUPITER", "true").lower() == "true",
             jupiter_slippage_bps=_safe_int("JUPITER_SLIPPAGE_BPS", "1500"),

@@ -262,7 +262,8 @@ class SignalShadowLoggerTests(unittest.IsolatedAsyncioTestCase):
                     "marketCapSol": 30.0,
                     "vSolInBondingCurve": 30.0,
                 })
-                bot.mint_pool.candidates[m].time = now - 180.0  # 3m old
+                bot.mint_pool.candidates[m].time = now - 200.0  # >3m old
+                bot.mint_pool._curve_history[m] = [(now - 200.0, 30.0)]
 
             # m_near: +15% curve growth (<30% min) -> logged as near_miss
             bot.onchain.curve_states[m_near] = _curve_state(v_sol=34.5, real_sol=4.5, pct=15.0)
@@ -342,9 +343,9 @@ class BatchedGraduationAndRpcChunkingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(alerts[0][0], "FAST")
 
             # Subsequent hot poll does NOT re-query already-graduated curve on RPC,
-            # and still executes post-graduation buy once 60s wait passes!
+            # and still executes post-graduation buy once settle wait passes!
             batch_count_before = len(bot.onchain.batch_calls)
-            bot.graduation._graduated_at[fast_mint] = time.time() - 75.0
+            bot.graduation._graduated_at[fast_mint] = time.time() - 95.0
             bot.market.tokens_by_mint[fast_mint] = _dex_token(fast_mint, age_sec=90.0, change_5m=-10.0)
 
             await bot._run_graduation_hot_poll()
